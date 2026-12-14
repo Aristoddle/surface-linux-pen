@@ -1,0 +1,19 @@
+version = 1
+default_mode = "ink"
+
+[tuning]
+scroll_mm_per_detent = 4.0
+zoom_mm_per_detent = 8.0
+drag_threshold_mm = 1.5
+natural_scroll = true
+
+[modes.ink]
+label = "Ink"
+side_drag = "scroll"          # hold side + drag on the screen = scroll; side + tap (no drag) stays a right click
+top_double = { goto = "zoom" }
+
+[modes.zoom]
+label = "Zoom"
+side_drag = "zoom"            # hold side + drag up/down = zoom in/out
+top_double = { goto = "ink" }
+timeout_s = 30                # back to Ink after 30 s idle
