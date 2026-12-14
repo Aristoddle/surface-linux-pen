@@ -19,6 +19,15 @@ pub enum Service {
 }
 
 impl Service {
+    /// What to tell the user after a successful Save. A stopped service does not reload anything.
+    pub fn saved_notice(&self) -> &'static str {
+        if self.running() {
+            "Saved. The pen service reloads the file on change."
+        } else {
+            "Saved. The pen service is not running; it reads this file when it starts."
+        }
+    }
+
     pub fn running(&self) -> bool {
         matches!(self, Service::Live { .. })
     }
@@ -185,5 +194,16 @@ mod tests {
         assert!(config.modes.contains_key(&status.mode), "the reported mode exists in the installed config");
         // Round trip: what the app would write back is still a valid config with the same meaning.
         assert_eq!(facet_core::Config::parse(&config.to_toml()).expect("round trip parses"), config);
+    }
+
+    #[test]
+    fn saved_notice_does_not_promise_a_reload_when_the_service_is_stopped() {
+        let live = classify(Ok(Some(HEALTHY)), NOW);
+        let stale = classify(Ok(Some(STALE)), NOW);
+        let missing = classify(Ok(None), NOW);
+        assert!(live.running() && live.saved_notice().contains("reloads"));
+        for s in [stale, missing] {
+            assert!(!s.running() && s.saved_notice().contains("not running"));
+        }
     }
 }

@@ -151,7 +151,7 @@ impl App {
                 self.model.set_on_disk(Some(self.model.draft.clone()));
                 self.disk_changed = false;
                 self.load_problem = None;
-                self.notice = Some((false, "Saved. The pen service reloads the file on change.".into()));
+                self.notice = Some((false, self.service.saved_notice().into()));
             }
             Err(e) => self.notice = Some((true, format!("{}{}", e.to_string()[..1].to_uppercase(), &e.to_string()[1..]))),
         }
