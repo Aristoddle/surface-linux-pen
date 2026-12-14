@@ -31,6 +31,8 @@ Development switches (none are needed on the Surface):
 | `FACET_SYSROOT` | read the System page from this directory instead of `/`; the page labels it as fixture data |
 | `FACET_PAGE` | page to open: `modes`, `tuning`, `system` |
 | `FACET_SELECT` | mode to select on the Modes page |
+| `FACET_SCALE` | UI scale; default 1.5 on Linux (the Surface panel runs at GNOME scale 1.0), 1.0 elsewhere |
+| `FACET_WINDOW` | window size in UI points, `WxH`; `1504x1003` is the Surface panel at scale 1.5 |
 | `FACET_SCROLL` | with `FACET_SHOT`: start the page scrolled down by this many px |
 | `FACET_SHOT_EDIT` | with `FACET_SHOT`: apply a sample tuning edit to the draft, to capture the unsaved state |
 | `FACET_SHOT_SAVE` | with `FACET_SHOT_EDIT`: also press Save, to exercise the write path end to end |

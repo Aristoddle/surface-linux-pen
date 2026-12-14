@@ -20,6 +20,25 @@ pub fn config_path(env: impl Fn(&str) -> Option<String>) -> PathBuf {
     }
 }
 
+/// UI scale applied on top of what the desktop reports. `FACET_SCALE` wins (clamped to 0.75..=3.0).
+/// Default 1.5 on Linux: the Surface Laptop panel is about 201 px per inch and GNOME runs it at scale 1.0,
+/// so nothing else scales the app. Elsewhere the desktop already scales, so 1.0.
+pub fn ui_scale(env: impl Fn(&str) -> Option<String>, is_linux: bool) -> f32 {
+    match env("FACET_SCALE").and_then(|v| v.trim().parse::<f32>().ok()) {
+        Some(v) if v.is_finite() && v > 0.0 => v.clamp(0.75, 3.0),
+        _ if is_linux => 1.5,
+        _ => 1.0,
+    }
+}
+
+/// `FACET_WINDOW=WxH` in UI points (development and screenshots, e.g. `1504x1003` = the Surface panel at 1.5).
+pub fn window_size(env: impl Fn(&str) -> Option<String>) -> Option<[f32; 2]> {
+    let v = env("FACET_WINDOW")?;
+    let (w, h) = v.trim().split_once(['x', 'X'])?;
+    let (w, h) = (w.parse::<f32>().ok()?, h.parse::<f32>().ok()?);
+    (w >= 320.0 && h >= 240.0 && w <= 8000.0 && h <= 8000.0).then_some([w, h])
+}
+
 pub fn os_env(key: &str) -> Option<String> {
     std::env::var(key).ok()
 }
@@ -40,5 +59,27 @@ mod tests {
         assert_eq!(config_path(env(&[("HOME", "/home/joe"), ("FACET_CONFIG", "/tmp/f.toml")])), PathBuf::from("/tmp/f.toml"));
         // an empty override is no override
         assert_eq!(status_path(env(&[("FACET_STATUS", "")])), PathBuf::from("/run/facet/status.json"));
+    }
+
+    #[test]
+    fn ui_scale_defaults_per_os_and_honours_a_sane_override() {
+        assert_eq!(ui_scale(env(&[]), true), 1.5);
+        assert_eq!(ui_scale(env(&[]), false), 1.0);
+        assert_eq!(ui_scale(env(&[("FACET_SCALE", "2")]), false), 2.0);
+        assert_eq!(ui_scale(env(&[("FACET_SCALE", "1.25")]), true), 1.25);
+        assert_eq!(ui_scale(env(&[("FACET_SCALE", "9")]), true), 3.0);
+        assert_eq!(ui_scale(env(&[("FACET_SCALE", "0.1")]), true), 0.75);
+        for bad in ["", "abc", "0", "-2", "NaN"] {
+            assert_eq!(ui_scale(env(&[("FACET_SCALE", bad)]), true), 1.5, "{bad}");
+        }
+    }
+
+    #[test]
+    fn window_size_parses_or_is_ignored() {
+        assert_eq!(window_size(env(&[("FACET_WINDOW", "1504x1003")])), Some([1504.0, 1003.0]));
+        for bad in ["", "1504", "axb", "10x10", "99999x100"] {
+            assert_eq!(window_size(env(&[("FACET_WINDOW", bad)])), None, "{bad}");
+        }
+        assert_eq!(window_size(env(&[])), None);
     }
 }

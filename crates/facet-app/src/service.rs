@@ -174,4 +174,16 @@ mod tests {
         assert_eq!(human_age(600_000), "10 min");
         assert_eq!(gesture_title("top_hold"), "Hold");
     }
+
+    /// The files the Surface bot captured from the running service must stay readable through the contract.
+    #[test]
+    fn live_surface_fixtures_parse_through_facet_core() {
+        let status = facet_core::Status::from_json(include_str!("../fixtures/status.json")).expect("live status.json parses");
+        assert!(!status.mode.is_empty() && !status.default_mode.is_empty());
+        let config = facet_core::Config::parse(include_str!("../fixtures/facet.toml")).expect("live facet.toml parses");
+        assert!(config.modes.contains_key(&config.default_mode));
+        assert!(config.modes.contains_key(&status.mode), "the reported mode exists in the installed config");
+        // Round trip: what the app would write back is still a valid config with the same meaning.
+        assert_eq!(facet_core::Config::parse(&config.to_toml()).expect("round trip parses"), config);
+    }
 }

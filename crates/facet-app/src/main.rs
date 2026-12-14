@@ -13,11 +13,14 @@ use eframe::egui;
 
 fn main() -> eframe::Result<()> {
     let shot = paths::os_env("FACET_SHOT").filter(|s| !s.is_empty());
+    // Window sizes are in desktop points; the UI is zoomed by `scale`, so size the window to keep the same layout.
+    let scale = paths::ui_scale(paths::os_env, cfg!(target_os = "linux"));
+    let [w, h] = paths::window_size(paths::os_env).unwrap_or([1100.0, 800.0]);
     let viewport = egui::ViewportBuilder::default()
         .with_title("Facet")
         .with_app_id("dev.lanzone.facet")
-        .with_inner_size([1100.0, 800.0])
-        .with_min_inner_size([760.0, 560.0])
+        .with_inner_size([w * scale, h * scale])
+        .with_min_inner_size([760.0 * scale, 560.0 * scale])
         // A screenshot run must not take focus from whatever the user is doing.
         .with_active(shot.is_none());
     #[allow(unused_mut)]
@@ -35,6 +38,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
+            cc.egui_ctx.set_zoom_factor(scale);
             Ok(Box::new(ui::App::from_env(shot.map(Into::into))))
         }),
     )
