@@ -20,7 +20,16 @@ fn main() -> eframe::Result<()> {
         .with_min_inner_size([760.0, 560.0])
         // A screenshot run must not take focus from whatever the user is doing.
         .with_active(shot.is_none());
-    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    #[allow(unused_mut)]
+    let mut options = eframe::NativeOptions { viewport, ..Default::default() };
+    // winit on macOS activates the app at launch whatever the window asks for; switch that off for screenshot runs.
+    #[cfg(target_os = "macos")]
+    if shot.is_some() {
+        options.event_loop_builder = Some(Box::new(|builder| {
+            use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+            builder.with_activate_ignoring_other_apps(false).with_activation_policy(ActivationPolicy::Accessory);
+        }));
+    }
     eframe::run_native(
         "Facet",
         options,

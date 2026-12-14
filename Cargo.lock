@@ -1042,6 +1042,7 @@ dependencies = [
  "eframe",
  "facet-core",
  "image",
+ "winit",
 ]
 
 [[package]]
