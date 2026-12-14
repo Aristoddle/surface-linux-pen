@@ -71,6 +71,7 @@ pub struct App {
     sys_source: Source,
     sys: SystemInfo,
     shot: Option<PathBuf>,
+    shot_scroll: Option<f32>,
     frames: u32,
 }
 
@@ -99,9 +100,19 @@ impl App {
             notice: None,
             sys_source: system::source(cfg!(target_os = "linux"), env("FACET_SYSROOT")),
             sys: SystemInfo::default(),
-            shot,
+            shot_scroll: env("FACET_SCROLL").and_then(|v| v.parse().ok()),
             frames: 0,
+            shot,
         };
+        // Screenshot runs only: show the unsaved state without anyone clicking.
+        if app.shot.is_some() && env("FACET_SHOT_EDIT").is_some() {
+            app.model.draft.tuning.scroll_mm_per_detent = 6.5;
+            app.model.draft.tuning.natural_scroll = false;
+            // ...and, when asked, push that edit through the real Save path.
+            if env("FACET_SHOT_SAVE").is_some() {
+                app.save();
+            }
+        }
         app.poll();
         app
     }
@@ -192,8 +203,18 @@ fn note(ui: &mut egui::Ui, text: impl Into<String>) {
     ui.label(meta(text));
 }
 
+/// A row of text and dots only. Rows default to the 44 px control height, which text does not need.
+fn text_row<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = 0.0;
+        ui.horizontal_wrapped(add).inner
+    })
+    .inner
+}
+
 fn dot(ui: &mut egui::Ui, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
+    // As tall as a line of body text, so the dot sits on the text's centre line in wrapped rows.
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 20.0), Sense::hover());
     ui.painter().circle_filled(rect.center(), 5.0, color);
 }
 
@@ -234,7 +255,7 @@ fn banner(ui: &mut egui::Ui, color: Color32, title: &str, detail: &str, mono_det
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 4.0;
-            ui.horizontal(|ui| {
+            text_row(ui, |ui| {
                 dot(ui, color);
                 ui.label(RichText::new(title).strong().size(SIZE_SECTION));
             });
@@ -285,9 +306,12 @@ fn bar(ui: &mut egui::Ui, fraction: f32) {
 }
 
 fn kv(ui: &mut egui::Ui, key: &str, value: impl Into<String>) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(key).color(TEXT_2));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(value).color(TEXT)));
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = 0.0;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(key).color(TEXT_2));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(value).color(TEXT)));
+        });
     });
 }
 
@@ -345,7 +369,7 @@ impl App {
                     banner(ui, DANGER, "Config error: the service is still using the last valid config", err, true);
                 }
                 for n in [service::version_note(st), service::config_path_note(st, &self.cfg_path)].into_iter().flatten() {
-                    ui.horizontal(|ui| {
+                    text_row(ui, |ui| {
                         dot(ui, WARNING);
                         ui.label(meta(n));
                     });
@@ -356,7 +380,7 @@ impl App {
                 device_tile(&mut cols[0], "Stylus", status.as_ref().map(|s| &s.stylus), live, "Screen digitizer not found");
                 device_tile(&mut cols[1], "Top button", status.as_ref().map(|s| &s.top_button), live, "Pen asleep or out of range");
                 tile(&mut cols[2], |ui| {
-                    ui.label(meta(if live { "Last top-button gesture" } else { "Last top-button gesture (last known)" }));
+                    ui.label(meta(if live || status.is_none() { "Last top-button gesture" } else { "Last top-button gesture (last known)" }));
                     match &status {
                         Some(st) => {
                             let g = st.last_top.as_deref().map(service::gesture_title).unwrap_or("None yet");
@@ -385,7 +409,7 @@ fn chip_tab(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
 fn tile(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new().fill(ELEVATED).corner_radius(R_CARD).inner_margin(Margin::symmetric(SP_LG as i8, SP_MD as i8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.set_min_height(66.0);
+        ui.set_min_height(62.0);
         ui.spacing_mut().item_spacing.y = 4.0;
         add(ui);
     });
@@ -400,7 +424,7 @@ fn device_tile(ui: &mut egui::Ui, title: &str, dev: Option<&DeviceStatus>, live:
             Some(DeviceStatus { node: Some(n), grabbed: true }) => (FRESH, "Grabbed by Facet", n.clone()),
             Some(DeviceStatus { node: Some(n), grabbed: false }) => (WARNING, "Present, not grabbed", n.clone()),
         };
-        ui.horizontal(|ui| {
+        text_row(ui, |ui| {
             dot(ui, if live { color } else { TEXT_2 });
             ui.label(RichText::new(state).color(if live { TEXT } else { TEXT_2 }));
         });
@@ -420,7 +444,10 @@ impl App {
             let validation = self.model.validation();
             let (color, state) = match (&validation, &self.load_problem, self.model.saved().is_some(), self.model.is_dirty()) {
                 (Err(e), ..) => (DANGER, format!("Cannot save: {e}")),
-                (_, Some(p), false, _) => (WARNING, format!("The file on disk is not valid ({p}). Showing the defaults; Save replaces the file and keeps a copy as facet.toml.invalid.bak.")),
+                (_, Some(p), false, _) => (
+                    WARNING,
+                    format!("The file on disk is not valid: {}. Showing the defaults. Save replaces the file and keeps a copy as facet.toml.invalid.bak.", store::one_line(p)),
+                ),
                 (_, _, false, _) => (WARNING, "Not saved yet: there is no config file. Save creates it.".to_string()),
                 (_, _, true, true) => (WARNING, "Unsaved changes".to_string()),
                 (_, _, true, false) => (FRESH, "Saved: matches the file on disk".to_string()),
@@ -435,7 +462,7 @@ impl App {
                     }
                     ui.with_layout(Layout::top_down(Align::Min), |ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
-                        ui.horizontal_wrapped(|ui| {
+                        text_row(ui, |ui| {
                             dot(ui, color);
                             ui.label(RichText::new(state).color(TEXT));
                         });
@@ -471,23 +498,25 @@ impl App {
             .show_inside(ui, |ui| {
                 section(ui, "Modes");
                 egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+                    ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
                     for name in &names {
                         let selected = *name == self.selected;
                         let sub = if self.model.is_default(name) { format!("{name} \u{00B7} default") } else { name.clone() };
                         let b = egui::Button::new(two_line(&self.model.display_label(name), &sub))
                             .fill(if selected { accent_soft() } else { SURFACE })
                             .stroke(line(1.0, if selected { accent_border() } else { SEPARATOR }));
-                        if ui.add_sized([ui.available_width(), 60.0], b).clicked() {
+                        if ui.add(b.min_size(egui::vec2(0.0, 60.0))).clicked() {
                             self.selected = name.clone();
                         }
                     }
-                    if ui.add_sized([ui.available_width(), TARGET], egui::Button::new("+  Add mode")).clicked() {
+                    if ui.add(egui::Button::new("+  Add mode").min_size(egui::vec2(0.0, TARGET))).clicked() {
                         self.selected = self.model.add_mode();
                     }
+                    });
                 });
             });
-        egui::CentralPanel::default().frame(egui::Frame::new()).show_inside(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.mode_editor(ui, &names));
+        egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(Margin { left: SP_LG as i8, ..Margin::ZERO })).show_inside(ui, |ui| {
+            self.page_scroll().show(ui, |ui| self.mode_editor(ui, &names));
         });
     }
 
@@ -532,7 +561,7 @@ impl App {
                 mode.label = (!label.is_empty()).then_some(label);
             }
             if is_default {
-                ui.horizontal(|ui| {
+                text_row(ui, |ui| {
                     dot(ui, ACCENT);
                     ui.label("Default mode: the pen starts here and comes back here.");
                 });
@@ -565,7 +594,7 @@ impl App {
                 ui.add_space(4.0);
                 ui.label(RichText::new(g.title()).strong());
                 if g == Gesture::Hold && !is_default {
-                    ui.horizontal(|ui| {
+                    text_row(ui, |ui| {
                         dot(ui, ACCENT);
                         ui.label(format!("Always returns to {default_label} (safety rule). Not configurable outside the default mode."));
                     });
@@ -644,7 +673,7 @@ impl App {
                 Some(DeleteBlocked::Referenced(refs)) => {
                     ui.label("Other modes switch to this one. Point them somewhere else, or clear them:");
                     for r in refs {
-                        ui.horizontal(|ui| {
+                        text_row(ui, |ui| {
                             dot(ui, WARNING);
                             ui.label(RichText::new(r.to_string()).monospace());
                         });
@@ -762,7 +791,7 @@ fn system_page(ui: &mut egui::Ui, source: &Source, s: &SystemInfo) {
             return;
         }
         Source::Fixture(p) => {
-            ui.horizontal(|ui| {
+            text_row(ui, |ui| {
                 dot(ui, WARNING);
                 ui.label(meta(format!("Fixture data from {} (FACET_SYSROOT), not this machine.", p.display())));
             });
@@ -855,10 +884,10 @@ impl eframe::App for App {
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| match self.page {
             Page::Modes => self.modes_page(ui),
             Page::Tuning => {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| tuning_page(ui, &mut self.model.draft.tuning));
+                self.page_scroll().show(ui, |ui| tuning_page(ui, &mut self.model.draft.tuning));
             }
             Page::System => {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| system_page(ui, &self.sys_source, &self.sys));
+                self.page_scroll().show(ui, |ui| system_page(ui, &self.sys_source, &self.sys));
             }
         });
         self.screenshot(ctx);
@@ -867,6 +896,15 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// The page's scroll area. A screenshot run can start it scrolled (`FACET_SCROLL=<px>`).
+    fn page_scroll(&self) -> egui::ScrollArea {
+        let area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        match self.shot_scroll {
+            Some(px) if self.shot.is_some() => area.vertical_scroll_offset(px),
+            _ => area,
+        }
+    }
+
     /// `FACET_SHOT=<file.png>`: after a few frames, save what the window shows and quit.
     fn screenshot(&mut self, ctx: &egui::Context) {
         let Some(path) = self.shot.clone() else { return };

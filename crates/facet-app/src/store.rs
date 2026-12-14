@@ -37,6 +37,17 @@ pub fn load(path: &Path) -> Loaded {
     }
 }
 
+/// A TOML error spans several lines (position, source excerpt, caret, cause). For a status line keep the
+/// position and the cause: the first and the last non-empty line.
+pub fn one_line(error: &str) -> String {
+    let lines: Vec<&str> = error.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    match (lines.first(), lines.last()) {
+        (Some(first), Some(last)) if lines.len() > 1 => format!("{first}: {last}"),
+        (Some(only), _) => only.to_string(),
+        _ => String::new(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum SaveError {
     /// The config does not validate. Nothing was written.
@@ -143,6 +154,17 @@ mod tests {
         fs::write(&p, "version = 1\ndefault_mode = \"ink\"\n[modes.ink]\nside_drga = \"scroll\"\n").unwrap();
         assert!(matches!(load(&p), Loaded::Invalid(_)));
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_multi_line_parse_error_is_summarised_on_one_line() {
+        let e = Config::parse("version = 1\ndefault_mode = \"ink\"\n[modes.ink]\nside_drga = \"scroll\"\n").unwrap_err().to_string();
+        assert!(e.lines().count() > 1);
+        let one = one_line(&e);
+        assert_eq!(one.lines().count(), 1);
+        assert!(one.contains("line 4") && one.contains("unknown field `side_drga`"), "{one}");
+        assert_eq!(one_line("plain"), "plain");
+        assert_eq!(one_line(""), "");
     }
 
     #[test]

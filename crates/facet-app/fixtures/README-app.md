@@ -31,4 +31,7 @@ Development switches (none are needed on the Surface):
 | `FACET_SYSROOT` | read the System page from this directory instead of `/`; the page labels it as fixture data |
 | `FACET_PAGE` | page to open: `modes`, `tuning`, `system` |
 | `FACET_SELECT` | mode to select on the Modes page |
+| `FACET_SCROLL` | with `FACET_SHOT`: start the page scrolled down by this many px |
+| `FACET_SHOT_EDIT` | with `FACET_SHOT`: apply a sample tuning edit to the draft, to capture the unsaved state |
+| `FACET_SHOT_SAVE` | with `FACET_SHOT_EDIT`: also press Save, to exercise the write path end to end |
 | `FACET_SHOT` | write a PNG of the window to this path after a few frames, then quit (window opens without taking focus) |

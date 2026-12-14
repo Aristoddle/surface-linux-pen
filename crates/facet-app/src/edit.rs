@@ -29,9 +29,9 @@ impl Gesture {
     }
     pub fn title(self) -> &'static str {
         match self {
-            Gesture::Single => "Top button: single click",
-            Gesture::Double => "Top button: double click",
-            Gesture::Hold => "Top button: hold",
+            Gesture::Single => "Single click",
+            Gesture::Double => "Double click",
+            Gesture::Hold => "Hold",
         }
     }
     fn slot(self, m: &Mode) -> &Option<Trigger> {

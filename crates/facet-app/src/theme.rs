@@ -67,6 +67,7 @@ pub fn apply(ctx: &egui::Context) {
     sp.icon_width = 26.0;
     sp.scroll.floating = false;
     sp.scroll.bar_width = 12.0;
+    sp.scroll.foreground_color = false;
 
     let mut v = egui::Visuals::dark();
     v.panel_fill = CANVAS;
