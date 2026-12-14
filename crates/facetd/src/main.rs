@@ -154,11 +154,11 @@ fn build_clone(
     b.build()
 }
 
-fn build_pointer() -> std::io::Result<VirtualDevice> {
+/// An ABSOLUTE pointer on the stylus's own coordinate grid (libinput: absolute pointer, like a VM tablet), so
+/// facetd can put the desktop pointer exactly under the pen before wheeling. Plus wheel (hi-res + legacy) and Ctrl.
+fn build_pointer(abs: &[(AbsoluteAxisCode, AbsInfo)]) -> std::io::Result<VirtualDevice> {
     let mut rel = AttributeSet::<RelativeAxisCode>::new();
     for r in [
-        RelativeAxisCode::REL_X,
-        RelativeAxisCode::REL_Y,
         RelativeAxisCode::REL_WHEEL,
         RelativeAxisCode::REL_HWHEEL,
         RelativeAxisCode::REL_WHEEL_HI_RES,
@@ -171,7 +171,13 @@ fn build_pointer() -> std::io::Result<VirtualDevice> {
         keys.insert(c);
     }
     let name = vname(POINTER_NAME);
-    VirtualDevice::builder()?.name(&name).with_relative_axes(&rel)?.with_keys(&keys)?.build()
+    let mut b = VirtualDevice::builder()?.name(&name).with_relative_axes(&rel)?.with_keys(&keys)?;
+    for (code, info) in abs {
+        if *code == AbsoluteAxisCode::ABS_X || *code == AbsoluteAxisCode::ABS_Y {
+            b = b.with_absolute_axis(&UinputAbsSetup::new(*code, *info))?;
+        }
+    }
+    b.build()
 }
 
 struct Wheel {
@@ -314,17 +320,7 @@ fn main() {
     std::thread::spawn(move || follow_top(tx, grab));
 
     let mut clone: Option<VirtualDevice> = None;
-    let mut pointer = if grab {
-        match build_pointer() {
-            Ok(p) => Some(p),
-            Err(e) => {
-                log(format!("cannot create {POINTER_NAME}: {e} (need /dev/uinput)"));
-                std::process::exit(1);
-            }
-        }
-    } else {
-        None
-    };
+    let mut pointer: Option<VirtualDevice> = None;
     let mut wheel = Wheel { acc_v: 0, acc_h: 0 };
     let mut status = Status {
         version: facet_core::status::STATUS_VERSION,
@@ -354,6 +350,13 @@ fn main() {
                         Ok(c) => Some(c),
                         Err(e) => {
                             log(format!("cannot create {CLONE_NAME}: {e}"));
+                            None
+                        }
+                    };
+                    pointer = match build_pointer(&abs) {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            log(format!("cannot create {POINTER_NAME}: {e}"));
                             None
                         }
                     };
@@ -440,6 +443,23 @@ fn main() {
                         }
                     } else {
                         log(format!("would wheel v={v} h={h} ctrl={ctrl}"));
+                    }
+                }
+                Out::PointerTo { x, y } => {
+                    if let Some(p) = pointer.as_mut() {
+                        // Two frames, the first one unit off: GNOME drops the first absolute event a fresh pointer
+                        // device sends (measured 2026-12-14: first jump never moved the cursor, the second landed
+                        // exactly), and the kernel drops a frame identical to the previous one. The second frame
+                        // is the real aim.
+                        let a = EventType::ABSOLUTE.0;
+                        for (ax, ay) in [(x + 1, y), (x, y)] {
+                            let _ = p.emit(&[
+                                InputEvent::new(a, AbsoluteAxisCode::ABS_X.0, ax),
+                                InputEvent::new(a, AbsoluteAxisCode::ABS_Y.0, ay),
+                            ]);
+                        }
+                    } else {
+                        log(format!("would aim pointer at {x},{y}"));
                     }
                 }
                 Out::ModeChanged { from, to, label, reason } => {
