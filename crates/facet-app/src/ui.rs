@@ -1,0 +1,894 @@
+//! Rendering only. Every decision shown here is computed by `service`, `edit`, `store` or `system`.
+//! Pen and touch rules: every target is at least 44 px (`theme::TARGET`), nothing is revealed by hover,
+//! and state is never carried by colour alone (every dot sits next to words).
+
+use crate::edit::{self, DeleteBlocked, EditModel, Gesture, GESTURES};
+use crate::service::{self, Service};
+use crate::store::{self, Loaded};
+use crate::system::{self, Source, SystemInfo};
+use crate::theme::*;
+use crate::paths;
+use eframe::egui::{self, text::LayoutJob, Align, Color32, FontId, Layout, Margin, RichText, Sense, TextFormat};
+use facet_core::{DeviceStatus, DragAction, Tuning};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+const POLL: Duration = Duration::from_millis(1000);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Modes,
+    Tuning,
+    System,
+}
+
+impl Page {
+    const ALL: [Page; 3] = [Page::Modes, Page::Tuning, Page::System];
+    fn title(self) -> &'static str {
+        match self {
+            Page::Modes => "Modes",
+            Page::Tuning => "Tuning",
+            Page::System => "System",
+        }
+    }
+    fn from_env(v: Option<String>) -> Page {
+        match v.as_deref() {
+            Some("tuning") => Page::Tuning,
+            Some("system") => Page::System,
+            _ => Page::Modes,
+        }
+    }
+}
+
+/// Edits collected while the mode editor borrows the draft, applied afterwards.
+enum Action {
+    Rename,
+    Delete,
+    ClearReferences,
+    MakeDefault,
+}
+
+pub struct App {
+    cfg_path: PathBuf,
+    status_path: PathBuf,
+    /// `FACET_NOW_MS`: a frozen clock for showing fixtures.
+    clock: Option<u64>,
+    model: EditModel,
+    /// Why the draft started from the defaults although a file exists (it did not parse or read).
+    load_problem: Option<String>,
+    /// The file changed on disk while there were unsaved edits.
+    disk_changed: bool,
+    service: Service,
+    last_poll: Option<Instant>,
+    page: Page,
+    selected: String,
+    rename_for: String,
+    rename_buf: String,
+    rename_err: Option<String>,
+    confirm_delete: bool,
+    /// Result of the last Save or Revert: (is_error, text).
+    notice: Option<(bool, String)>,
+    sys_source: Source,
+    sys: SystemInfo,
+    shot: Option<PathBuf>,
+    frames: u32,
+}
+
+impl App {
+    pub fn from_env(shot: Option<PathBuf>) -> App {
+        let env = paths::os_env;
+        let cfg_path = paths::config_path(env);
+        let loaded = store::load(&cfg_path);
+        let model = EditModel::new(loaded.config().cloned());
+        let selected = env("FACET_SELECT").filter(|s| model.draft.modes.contains_key(s)).unwrap_or_else(|| model.draft.default_mode.clone());
+        let mut app = App {
+            status_path: paths::status_path(env),
+            clock: env("FACET_NOW_MS").and_then(|v| v.parse().ok()),
+            load_problem: load_problem(&loaded),
+            cfg_path,
+            model,
+            disk_changed: false,
+            service: Service::Missing,
+            last_poll: None,
+            page: Page::from_env(env("FACET_PAGE")),
+            selected,
+            rename_for: String::new(),
+            rename_buf: String::new(),
+            rename_err: None,
+            confirm_delete: false,
+            notice: None,
+            sys_source: system::source(cfg!(target_os = "linux"), env("FACET_SYSROOT")),
+            sys: SystemInfo::default(),
+            shot,
+            frames: 0,
+        };
+        app.poll();
+        app
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.clock.unwrap_or_else(service::now_ms)
+    }
+
+    /// Once a second: re-read the status file, the config file and the system page.
+    fn poll(&mut self) {
+        if self.last_poll.is_some_and(|t| t.elapsed() < POLL) {
+            return;
+        }
+        self.last_poll = Some(Instant::now());
+        self.service = service::read(&self.status_path, self.now_ms());
+        let loaded = store::load(&self.cfg_path);
+        if loaded.config() != self.model.saved() {
+            // Someone else wrote the file (chezmoi, an editor). Follow it unless that would drop edits.
+            let had_edits = self.model.can_revert();
+            self.model.set_on_disk(loaded.config().cloned());
+            if had_edits {
+                self.disk_changed = true;
+            } else {
+                self.model.revert();
+            }
+        }
+        self.load_problem = load_problem(&loaded);
+        if let Some(root) = self.sys_source.root() {
+            self.sys = system::read(&root);
+        }
+    }
+
+    fn save(&mut self) {
+        match store::save_atomic(&self.cfg_path, &self.model.draft) {
+            Ok(()) => {
+                self.model.set_on_disk(Some(self.model.draft.clone()));
+                self.disk_changed = false;
+                self.load_problem = None;
+                self.notice = Some((false, "Saved. The pen service reloads the file on change.".into()));
+            }
+            Err(e) => self.notice = Some((true, format!("{}{}", e.to_string()[..1].to_uppercase(), &e.to_string()[1..]))),
+        }
+    }
+
+    fn revert(&mut self) {
+        let loaded = store::load(&self.cfg_path);
+        self.model.set_on_disk(loaded.config().cloned());
+        self.model.revert();
+        self.load_problem = load_problem(&loaded);
+        self.disk_changed = false;
+        self.confirm_delete = false;
+        self.rename_for.clear();
+        self.notice = Some((false, if loaded.config().is_some() { "Reverted to the file on disk.".into() } else { "Reverted to the built-in defaults.".into() }));
+    }
+}
+
+fn load_problem(loaded: &Loaded) -> Option<String> {
+    match loaded {
+        Loaded::Invalid(e) | Loaded::Unreadable(e) => Some(e.clone()),
+        _ => None,
+    }
+}
+
+// ---------- small building blocks ----------
+
+fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::new()
+        .fill(SURFACE)
+        .stroke(line(1.0, SEPARATOR))
+        .corner_radius(R_CARD)
+        .inner_margin(Margin::same(SP_LG as i8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.label(RichText::new(title).size(SIZE_SECTION).strong());
+}
+
+fn meta(text: impl Into<String>) -> RichText {
+    RichText::new(text).size(SIZE_META).color(TEXT_2)
+}
+
+fn note(ui: &mut egui::Ui, text: impl Into<String>) {
+    ui.label(meta(text));
+}
+
+fn dot(ui: &mut egui::Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
+    ui.painter().circle_filled(rect.center(), 5.0, color);
+}
+
+/// A choice that is on or off. Selected = soft accent fill, accent border and a check mark.
+fn chip(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
+    let text = if selected { format!("\u{2714}  {label}") } else { label.to_string() };
+    let button = egui::Button::new(RichText::new(text).color(TEXT))
+        .min_size(egui::vec2(TARGET, TARGET))
+        .fill(if selected { accent_soft() } else { ELEVATED })
+        .stroke(line(1.0, if selected { accent_border() } else { SEPARATOR }));
+    ui.add(button)
+}
+
+fn button(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Response {
+    ui.add_enabled(enabled, egui::Button::new(label).min_size(egui::vec2(TARGET, TARGET)))
+}
+
+/// The one primary action of a bar. Soft accent, never a solid cyan block.
+fn primary_button(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Response {
+    let b = egui::Button::new(RichText::new(label).strong().color(TEXT))
+        .min_size(egui::vec2(120.0, TARGET))
+        .fill(accent_soft())
+        .stroke(line(1.0, ACCENT));
+    ui.add_enabled(enabled, b)
+}
+
+fn danger_button(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Response {
+    let b = egui::Button::new(RichText::new(label).color(TEXT)).min_size(egui::vec2(TARGET, TARGET)).fill(tint(DANGER)).stroke(line(1.0, DANGER));
+    ui.add_enabled(enabled, b)
+}
+
+fn banner(ui: &mut egui::Ui, color: Color32, title: &str, detail: &str, mono_detail: bool) {
+    egui::Frame::new()
+        .fill(tint(color))
+        .stroke(line(1.0, color))
+        .corner_radius(R_CARD)
+        .inner_margin(Margin::symmetric(SP_LG as i8, SP_MD as i8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.horizontal(|ui| {
+                dot(ui, color);
+                ui.label(RichText::new(title).strong().size(SIZE_SECTION));
+            });
+            if !detail.is_empty() {
+                let t = RichText::new(detail).color(TEXT);
+                ui.label(if mono_detail { t.monospace() } else { t.size(SIZE_META) });
+            }
+        });
+}
+
+fn text_field(ui: &mut egui::Ui, buf: &mut String, hint: &str) -> egui::Response {
+    ui.add(
+        egui::TextEdit::singleline(buf)
+            .hint_text(hint)
+            .desired_width(300.0)
+            .min_size(egui::vec2(0.0, TARGET))
+            .vertical_align(Align::Center)
+            .margin(Margin::symmetric(SP_MD as i8, 8)),
+    )
+}
+
+/// − slider + : the slider for a drag, the buttons for exact single steps with a pen.
+fn stepped_f64(ui: &mut egui::Ui, value: &mut f64, range: std::ops::RangeInclusive<f64>, step: f64, unit: &str) {
+    let (lo, hi) = (*range.start(), *range.end());
+    ui.horizontal(|ui| {
+        if button(ui, *value > lo, "\u{2212}").clicked() {
+            *value -= step;
+        }
+        ui.scope(|ui| {
+            ui.visuals_mut().selection.bg_fill = ACCENT;
+            ui.add(egui::Slider::new(value, range).step_by(step).fixed_decimals(1).suffix(unit).trailing_fill(true));
+        });
+        if button(ui, *value < hi, "+").clicked() {
+            *value += step;
+        }
+    });
+    // Keep the file tidy: one decimal, inside the offered range.
+    *value = ((*value / step).round() * step * 10.0).round() / 10.0;
+    *value = value.clamp(lo, hi);
+}
+
+fn bar(ui: &mut egui::Ui, fraction: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 10.0), Sense::hover());
+    ui.painter().rect_filled(rect, 5.0, TRACK);
+    let mut fill = rect;
+    fill.set_width(rect.width() * fraction.clamp(0.0, 1.0));
+    ui.painter().rect_filled(fill, 5.0, ACCENT);
+}
+
+fn kv(ui: &mut egui::Ui, key: &str, value: impl Into<String>) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(key).color(TEXT_2));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(value).color(TEXT)));
+    });
+}
+
+fn two_line(title: &str, sub: &str) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    job.append(title, 0.0, TextFormat { font_id: FontId::proportional(SIZE_BODY), color: TEXT, ..Default::default() });
+    job.append(&format!("\n{sub}"), 0.0, TextFormat { font_id: FontId::proportional(SIZE_META), color: TEXT_2, ..Default::default() });
+    job
+}
+
+// ---------- header ----------
+
+impl App {
+    fn header(&mut self, ctx: &egui::Context) {
+        let frame = egui::Frame::new().fill(SURFACE).inner_margin(Margin::symmetric(SP_XL as i8, SP_LG as i8));
+        egui::TopBottomPanel::top("header").frame(frame).show(ctx, |ui| {
+            let live = self.service.running();
+            let status = self.service.status().cloned();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Facet").size(SIZE_DISPLAY).strong());
+                ui.add_space(SP_MD);
+                match &status {
+                    Some(st) => {
+                        egui::Frame::new()
+                            .fill(if live { accent_soft() } else { ELEVATED })
+                            .stroke(line(1.0, if live { accent_border() } else { SEPARATOR }))
+                            .corner_radius(R_CONTROL)
+                            .inner_margin(Margin::symmetric(SP_MD as i8, 6))
+                            .show(ui, |ui| {
+                                ui.label(meta(if live { "Mode" } else { "Last known mode" }));
+                                let label = if st.mode_label.is_empty() { &st.mode } else { &st.mode_label };
+                                ui.label(RichText::new(label).size(SIZE_SECTION).strong().color(if live { TEXT } else { TEXT_2 }));
+                            });
+                        let home = if st.mode == st.default_mode { "this is the default mode".to_string() } else { format!("default is {}", st.default_mode) };
+                        ui.label(meta(format!("{} \u{00B7} {home}", st.mode)));
+                    }
+                    None => {
+                        ui.label(RichText::new("Mode unknown").color(TEXT_2));
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    for page in Page::ALL.iter().rev() {
+                        if chip_tab(ui, self.page == *page, page.title()).clicked() {
+                            self.page = *page;
+                        }
+                    }
+                });
+            });
+
+            if let Some(detail) = self.service.not_running_detail(&self.status_path) {
+                banner(ui, WARNING, "Pen service not running", &detail, false);
+            }
+            if let Some(st) = &status {
+                if let Some(err) = &st.config_error {
+                    banner(ui, DANGER, "Config error: the service is still using the last valid config", err, true);
+                }
+                for n in [service::version_note(st), service::config_path_note(st, &self.cfg_path)].into_iter().flatten() {
+                    ui.horizontal(|ui| {
+                        dot(ui, WARNING);
+                        ui.label(meta(n));
+                    });
+                }
+            }
+
+            ui.columns(3, |cols| {
+                device_tile(&mut cols[0], "Stylus", status.as_ref().map(|s| &s.stylus), live, "Screen digitizer not found");
+                device_tile(&mut cols[1], "Top button", status.as_ref().map(|s| &s.top_button), live, "Pen asleep or out of range");
+                tile(&mut cols[2], |ui| {
+                    ui.label(meta(if live { "Last top-button gesture" } else { "Last top-button gesture (last known)" }));
+                    match &status {
+                        Some(st) => {
+                            let g = st.last_top.as_deref().map(service::gesture_title).unwrap_or("None yet");
+                            ui.label(RichText::new(g).color(if live { TEXT } else { TEXT_2 }));
+                            ui.label(meta(format!("{} frames \u{00B7} {} wheel steps since start", st.frames, st.wheel_steps)));
+                        }
+                        None => {
+                            ui.label(RichText::new("Unknown").color(TEXT_2));
+                            ui.label(meta("No status to read"));
+                        }
+                    }
+                });
+            });
+        });
+    }
+}
+
+fn chip_tab(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
+    let b = egui::Button::new(RichText::new(label).color(TEXT).strong())
+        .min_size(egui::vec2(96.0, TARGET))
+        .fill(if selected { accent_soft() } else { Color32::TRANSPARENT })
+        .stroke(line(1.0, if selected { accent_border() } else { SEPARATOR }));
+    ui.add(b)
+}
+
+fn tile(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new().fill(ELEVATED).corner_radius(R_CARD).inner_margin(Margin::symmetric(SP_LG as i8, SP_MD as i8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.set_min_height(66.0);
+        ui.spacing_mut().item_spacing.y = 4.0;
+        add(ui);
+    });
+}
+
+fn device_tile(ui: &mut egui::Ui, title: &str, dev: Option<&DeviceStatus>, live: bool, absent_hint: &str) {
+    tile(ui, |ui| {
+        ui.label(meta(if live || dev.is_none() { title.to_string() } else { format!("{title} (last known)") }));
+        let (color, state, detail) = match dev {
+            None => (TEXT_2, "Unknown", "No status to read".to_string()),
+            Some(DeviceStatus { node: None, .. }) => (TEXT_2, "Not connected", absent_hint.to_string()),
+            Some(DeviceStatus { node: Some(n), grabbed: true }) => (FRESH, "Grabbed by Facet", n.clone()),
+            Some(DeviceStatus { node: Some(n), grabbed: false }) => (WARNING, "Present, not grabbed", n.clone()),
+        };
+        ui.horizontal(|ui| {
+            dot(ui, if live { color } else { TEXT_2 });
+            ui.label(RichText::new(state).color(if live { TEXT } else { TEXT_2 }));
+        });
+        ui.label(meta(detail));
+    });
+}
+
+// ---------- save bar ----------
+
+impl App {
+    fn save_bar(&mut self, ctx: &egui::Context) {
+        let frame = egui::Frame::new().fill(SURFACE).inner_margin(Margin::symmetric(SP_XL as i8, SP_MD as i8));
+        egui::TopBottomPanel::bottom("savebar").frame(frame).show(ctx, |ui| {
+            if self.disk_changed {
+                banner(ui, WARNING, "facet.toml changed on disk while you were editing", "Save replaces the file with your edits. Revert loads the new file and drops your edits.", false);
+            }
+            let validation = self.model.validation();
+            let (color, state) = match (&validation, &self.load_problem, self.model.saved().is_some(), self.model.is_dirty()) {
+                (Err(e), ..) => (DANGER, format!("Cannot save: {e}")),
+                (_, Some(p), false, _) => (WARNING, format!("The file on disk is not valid ({p}). Showing the defaults; Save replaces the file and keeps a copy as facet.toml.invalid.bak.")),
+                (_, _, false, _) => (WARNING, "Not saved yet: there is no config file. Save creates it.".to_string()),
+                (_, _, true, true) => (WARNING, "Unsaved changes".to_string()),
+                (_, _, true, false) => (FRESH, "Saved: matches the file on disk".to_string()),
+            };
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if primary_button(ui, self.model.can_save(), "Save").clicked() {
+                        self.save();
+                    }
+                    if button(ui, self.model.can_revert() || self.disk_changed, "Revert").clicked() {
+                        self.revert();
+                    }
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.horizontal_wrapped(|ui| {
+                            dot(ui, color);
+                            ui.label(RichText::new(state).color(TEXT));
+                        });
+                        ui.label(meta(self.cfg_path.display().to_string()));
+                        if let Some((is_err, text)) = &self.notice {
+                            ui.label(RichText::new(text).size(SIZE_META).color(if *is_err { DANGER } else { TEXT_2 }));
+                        }
+                    });
+                });
+            });
+        });
+    }
+}
+
+// ---------- modes ----------
+
+impl App {
+    fn modes_page(&mut self, ui: &mut egui::Ui) {
+        if !self.model.draft.modes.contains_key(&self.selected) {
+            self.selected = self.model.draft.default_mode.clone();
+        }
+        if self.rename_for != self.selected {
+            self.rename_for = self.selected.clone();
+            self.rename_buf = self.selected.clone();
+            self.rename_err = None;
+            self.confirm_delete = false;
+        }
+        let names = self.model.mode_names();
+        egui::SidePanel::left("mode_list")
+            .resizable(false)
+            .exact_width(270.0)
+            .frame(egui::Frame::new().inner_margin(Margin { right: SP_LG as i8, ..Margin::ZERO }))
+            .show_inside(ui, |ui| {
+                section(ui, "Modes");
+                egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+                    for name in &names {
+                        let selected = *name == self.selected;
+                        let sub = if self.model.is_default(name) { format!("{name} \u{00B7} default") } else { name.clone() };
+                        let b = egui::Button::new(two_line(&self.model.display_label(name), &sub))
+                            .fill(if selected { accent_soft() } else { SURFACE })
+                            .stroke(line(1.0, if selected { accent_border() } else { SEPARATOR }));
+                        if ui.add_sized([ui.available_width(), 60.0], b).clicked() {
+                            self.selected = name.clone();
+                        }
+                    }
+                    if ui.add_sized([ui.available_width(), TARGET], egui::Button::new("+  Add mode")).clicked() {
+                        self.selected = self.model.add_mode();
+                    }
+                });
+            });
+        egui::CentralPanel::default().frame(egui::Frame::new()).show_inside(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.mode_editor(ui, &names));
+        });
+    }
+
+    fn mode_editor(&mut self, ui: &mut egui::Ui, names: &[String]) {
+        let name = self.selected.clone();
+        let is_default = self.model.is_default(&name);
+        let default_name = self.model.draft.default_mode.clone();
+        let default_label = self.model.display_label(&default_name);
+        let labels: Vec<(String, String)> = names.iter().map(|n| (n.clone(), self.model.display_label(n))).collect();
+        let blocked = self.model.delete_blocked(&name);
+        let mut action = None;
+
+        // The engine's safety rule, stated where modes are edited.
+        egui::Frame::new().fill(accent_soft()).stroke(line(1.0, accent_border())).corner_radius(R_CARD).inner_margin(Margin::same(SP_LG as i8)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.label(RichText::new("Safety rule").strong());
+            ui.label(format!(
+                "Holding the top button always returns to the default mode ({default_label}) from any other mode, whatever is configured here. A mode can never trap the pen."
+            ));
+        });
+
+        let Some(mode) = self.model.draft.modes.get_mut(&name) else { return };
+
+        card(ui, |ui| {
+            section(ui, "Name and label");
+            note(ui, "Name: the key in facet.toml and what the service reports. Lowercase letters, digits, - and _.");
+            ui.horizontal(|ui| {
+                text_field(ui, &mut self.rename_buf, "mode name");
+                if button(ui, self.rename_buf != name, "Rename").clicked() {
+                    action = Some(Action::Rename);
+                }
+            });
+            if let Some(e) = &self.rename_err {
+                ui.label(RichText::new(e).color(DANGER));
+            } else if self.rename_buf != name {
+                note(ui, "Rename also updates every gesture that switches to this mode.");
+            }
+            note(ui, "Label: the short name shown in the HUD and in this app.");
+            let mut label = mode.label.clone().unwrap_or_default();
+            if text_field(ui, &mut label, &name).changed() {
+                mode.label = (!label.is_empty()).then_some(label);
+            }
+            if is_default {
+                ui.horizontal(|ui| {
+                    dot(ui, ACCENT);
+                    ui.label("Default mode: the pen starts here and comes back here.");
+                });
+            } else if button(ui, true, "Make this the default mode").clicked() {
+                action = Some(Action::MakeDefault);
+            }
+        });
+
+        card(ui, |ui| {
+            section(ui, "Side button + drag");
+            note(ui, "What happens when you hold the side button and drag the pen on the screen.");
+            ui.horizontal_wrapped(|ui| {
+                for (a, title) in [(DragAction::Passthrough, "Right click"), (DragAction::Scroll, "Scroll"), (DragAction::Zoom, "Zoom")] {
+                    if chip(ui, mode.side_drag == a, title).clicked() {
+                        mode.side_drag = a;
+                    }
+                }
+            });
+            note(ui, match mode.side_drag {
+                DragAction::Passthrough => "The side button stays what the hardware sends: a right click.",
+                DragAction::Scroll => "The page follows the pen, up/down and left/right. Side + tap without moving is still a right click.",
+                DragAction::Zoom => "Drag up to zoom in, down to zoom out (Ctrl + wheel). Side + tap without moving is still a right click.",
+            });
+        });
+
+        card(ui, |ui| {
+            section(ui, "Top button");
+            note(ui, "Each gesture can switch to a mode. The pen reports a gesture once, after you let go.");
+            for g in GESTURES {
+                ui.add_space(4.0);
+                ui.label(RichText::new(g.title()).strong());
+                if g == Gesture::Hold && !is_default {
+                    ui.horizontal(|ui| {
+                        dot(ui, ACCENT);
+                        ui.label(format!("Always returns to {default_label} (safety rule). Not configurable outside the default mode."));
+                    });
+                    if let Some(stored) = g.goto(mode).map(str::to_string) {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(meta(format!("facet.toml also says top_hold switches to \"{stored}\" here. The service ignores it.")));
+                            if button(ui, true, "Remove it").clicked() {
+                                g.set_goto(mode, None);
+                            }
+                        });
+                    }
+                    continue;
+                }
+                let current = g.goto(mode).map(str::to_string);
+                ui.horizontal_wrapped(|ui| {
+                    if chip(ui, current.is_none(), "Nothing").clicked() {
+                        g.set_goto(mode, None);
+                    }
+                    for (n, label) in &labels {
+                        let text = if *n == name { format!("{label} (this mode)") } else { label.clone() };
+                        if chip(ui, current.as_deref() == Some(n.as_str()), &text).clicked() {
+                            g.set_goto(mode, Some(n));
+                        }
+                    }
+                });
+            }
+        });
+
+        card(ui, |ui| {
+            section(ui, "Idle timeout");
+            if is_default {
+                note(ui, "The default mode never times out: there is nowhere to fall back to.");
+                if let Some(t) = mode.timeout_s {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(meta(format!("facet.toml has timeout_s = {t} here. The service ignores it.")));
+                        if button(ui, true, "Remove it").clicked() {
+                            mode.timeout_s = None;
+                        }
+                    });
+                }
+                return;
+            }
+            note(ui, format!("Return to {default_label} after this long without pen activity."));
+            ui.horizontal_wrapped(|ui| {
+                if chip(ui, mode.timeout_s.is_none(), "Stay until switched").clicked() {
+                    mode.timeout_s = None;
+                }
+                if chip(ui, mode.timeout_s.is_some(), "Return after idle").clicked() && mode.timeout_s.is_none() {
+                    mode.timeout_s = Some(edit::TIMEOUT_DEFAULT_S);
+                }
+            });
+            if let Some(t) = mode.timeout_s.as_mut() {
+                ui.horizontal(|ui| {
+                    if button(ui, *t > edit::TIMEOUT_MIN_S, "\u{2212}").clicked() {
+                        *t = t.saturating_sub(5);
+                    }
+                    ui.scope(|ui| {
+                        ui.visuals_mut().selection.bg_fill = ACCENT;
+                        ui.add(egui::Slider::new(t, edit::TIMEOUT_MIN_S..=edit::TIMEOUT_MAX_S).logarithmic(true).suffix(" s").trailing_fill(true));
+                    });
+                    if button(ui, *t < edit::TIMEOUT_MAX_S, "+").clicked() {
+                        *t += 5;
+                    }
+                });
+                *t = (*t).clamp(edit::TIMEOUT_MIN_S, edit::TIMEOUT_MAX_S);
+                note(ui, format!("Range {} s to {} min. The buttons step by 5 s.", edit::TIMEOUT_MIN_S, edit::TIMEOUT_MAX_S / 60));
+            }
+        });
+
+        card(ui, |ui| {
+            section(ui, "Delete");
+            match &blocked {
+                Some(DeleteBlocked::IsDefault) => {
+                    ui.label("The default mode cannot be deleted. Make another mode the default first.");
+                }
+                Some(DeleteBlocked::Referenced(refs)) => {
+                    ui.label("Other modes switch to this one. Point them somewhere else, or clear them:");
+                    for r in refs {
+                        ui.horizontal(|ui| {
+                            dot(ui, WARNING);
+                            ui.label(RichText::new(r.to_string()).monospace());
+                        });
+                    }
+                    let n = refs.len();
+                    if button(ui, true, &format!("Clear {n} reference{} (those gestures then do nothing)", if n == 1 { "" } else { "s" })).clicked() {
+                        action = Some(Action::ClearReferences);
+                    }
+                }
+                Some(DeleteBlocked::NoSuchMode) => {}
+                None => {
+                    if !self.confirm_delete {
+                        if button(ui, true, "Delete this mode").clicked() {
+                            self.confirm_delete = true;
+                        }
+                    } else {
+                        ui.label(format!("Delete \"{name}\"? Nothing is written until you Save, and Revert brings it back."));
+                        ui.horizontal(|ui| {
+                            if danger_button(ui, true, "Delete").clicked() {
+                                action = Some(Action::Delete);
+                            }
+                            if button(ui, true, "Keep").clicked() {
+                                self.confirm_delete = false;
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        match action {
+            Some(Action::Rename) => {
+                let new = self.rename_buf.trim().to_string();
+                match self.model.rename_mode(&name, &new) {
+                    Ok(()) => {
+                        self.selected = new.clone();
+                        self.rename_for = new.clone();
+                        self.rename_buf = new;
+                        self.rename_err = None;
+                    }
+                    Err(e) => self.rename_err = Some(e.to_string()),
+                }
+            }
+            Some(Action::MakeDefault) => {
+                self.model.set_default(&name);
+            }
+            Some(Action::ClearReferences) => {
+                self.model.clear_references(&name);
+            }
+            Some(Action::Delete) => {
+                if self.model.delete_mode(&name).is_ok() {
+                    self.selected = self.model.draft.default_mode.clone();
+                }
+                self.confirm_delete = false;
+            }
+            None => {}
+        }
+    }
+}
+
+// ---------- tuning ----------
+
+fn tuning_page(ui: &mut egui::Ui, t: &mut Tuning) {
+    let defaults = Tuning::default();
+    card(ui, |ui| {
+        section(ui, "Scroll speed");
+        note(ui, "Pen travel for one wheel step while scrolling. Smaller = faster.");
+        stepped_f64(ui, &mut t.scroll_mm_per_detent, 0.5..=20.0, 0.1, " mm per step");
+        note(ui, format!("Range 0.5 to 20 mm. Default {:.1} mm.", defaults.scroll_mm_per_detent));
+    });
+    card(ui, |ui| {
+        section(ui, "Zoom speed");
+        note(ui, "Pen travel for one zoom step. Smaller = faster.");
+        stepped_f64(ui, &mut t.zoom_mm_per_detent, 0.5..=40.0, 0.1, " mm per step");
+        note(ui, format!("Range 0.5 to 40 mm. Default {:.1} mm.", defaults.zoom_mm_per_detent));
+    });
+    card(ui, |ui| {
+        section(ui, "Drag threshold");
+        note(ui, "With the side button held, a touch that moves less than this is a right click, not a drag.");
+        stepped_f64(ui, &mut t.drag_threshold_mm, 0.0..=10.0, 0.1, " mm");
+        note(ui, format!("Range 0 to 10 mm. Default {:.1} mm. At 0 every side + touch is a drag.", defaults.drag_threshold_mm));
+    });
+    card(ui, |ui| {
+        section(ui, "Scroll direction");
+        ui.horizontal_wrapped(|ui| {
+            if chip(ui, t.natural_scroll, "Natural").clicked() {
+                t.natural_scroll = true;
+            }
+            if chip(ui, !t.natural_scroll, "Wheel").clicked() {
+                t.natural_scroll = false;
+            }
+        });
+        note(ui, if t.natural_scroll { "The page follows the pen, like a touchscreen. This is the default." } else { "Like a mouse wheel: moving the pen down scrolls down." });
+    });
+    card(ui, |ui| {
+        ui.horizontal(|ui| {
+            if button(ui, *t != defaults, "Reset tuning to defaults").clicked() {
+                *t = defaults.clone();
+            }
+            note(ui, "Changes the draft only. Nothing is written until you Save.");
+        });
+    });
+}
+
+// ---------- system ----------
+
+fn system_page(ui: &mut egui::Ui, source: &Source, s: &SystemInfo) {
+    match source {
+        Source::Unavailable => {
+            card(ui, |ui| {
+                section(ui, "System");
+                ui.label("Not available on this OS.");
+                note(ui, "This page reads Linux sysfs and procfs. On the Surface it shows power profile, zram, swappiness, memory, battery and thermals.");
+            });
+            return;
+        }
+        Source::Fixture(p) => {
+            ui.horizontal(|ui| {
+                dot(ui, WARNING);
+                ui.label(meta(format!("Fixture data from {} (FACET_SYSROOT), not this machine.", p.display())));
+            });
+        }
+        Source::Host => {}
+    }
+    let missing = |ui: &mut egui::Ui, what: &str| note(ui, format!("{what}: not reported by this kernel."));
+    ui.columns(2, |cols| {
+        let ui = &mut cols[0];
+        card(ui, |ui| {
+            section(ui, "Power profile");
+            match &s.power_profile {
+                Some(p) => {
+                    ui.label(RichText::new(p).size(SIZE_DISPLAY));
+                    if !s.power_profile_choices.is_empty() {
+                        note(ui, format!("Offered by the firmware: {}", s.power_profile_choices.join(", ")));
+                    }
+                }
+                None => missing(ui, "ACPI platform profile"),
+            }
+        });
+        card(ui, |ui| {
+            section(ui, "Memory");
+            match &s.memory {
+                Some(m) => {
+                    ui.label(RichText::new(format!("{} of {} in use", system::fmt_kb(m.used_kb()), system::fmt_kb(m.total_kb))).size(SIZE_DISPLAY));
+                    bar(ui, m.used_fraction());
+                    kv(ui, "Available", system::fmt_kb(m.available_kb));
+                    kv(ui, "Swap in use", format!("{} of {}", system::fmt_kb(m.swap_used_kb()), system::fmt_kb(m.swap_total_kb)));
+                }
+                None => missing(ui, "/proc/meminfo"),
+            }
+            match s.swappiness {
+                Some(v) => kv(ui, "Swappiness (vm.swappiness)", v.to_string()),
+                None => missing(ui, "vm.swappiness"),
+            }
+        });
+        card(ui, |ui| {
+            section(ui, "zram");
+            if s.zram.is_empty() {
+                note(ui, "No zram device is set up.");
+            }
+            for z in &s.zram {
+                ui.label(RichText::new(format!("{} \u{00B7} {}", z.name, system::fmt_bytes(z.disksize_bytes))).size(SIZE_SECTION));
+                kv(ui, "Data stored", system::fmt_bytes(z.orig_bytes));
+                kv(ui, "RAM used for it", system::fmt_bytes(z.mem_used_bytes));
+                kv(ui, "Compression", z.ratio().map(|r| format!("{r:.2} : 1")).unwrap_or_else(|| "nothing stored yet".into()));
+                kv(ui, "Algorithm", z.algorithm.clone().unwrap_or_else(|| "unknown".into()));
+            }
+        });
+        let ui = &mut cols[1];
+        card(ui, |ui| {
+            section(ui, "Battery");
+            if s.batteries.is_empty() {
+                note(ui, "No battery reported.");
+            }
+            for b in &s.batteries {
+                let pct = b.capacity_pct.map(|p| format!("{p} %")).unwrap_or_else(|| "unknown".into());
+                ui.label(RichText::new(format!("{pct} \u{00B7} {}", b.status.as_deref().unwrap_or("state unknown"))).size(SIZE_DISPLAY));
+                bar(ui, b.capacity_pct.unwrap_or(0) as f32 / 100.0);
+                let opt = |v: Option<String>| v.unwrap_or_else(|| "not reported".into());
+                kv(ui, "Power draw", opt(b.power_w.map(|w| format!("{w:.1} W"))));
+                kv(ui, "Charge", opt(b.energy_now_wh.zip(b.energy_full_wh).map(|(n, f)| format!("{n:.1} of {f:.1} Wh"))));
+                kv(ui, "Health (full vs design)", opt(b.health_pct().map(|h| format!("{h:.0} %"))));
+                kv(ui, "Cycles", opt(b.cycle_count.map(|c| c.to_string())));
+                note(ui, b.name.clone());
+            }
+        });
+        card(ui, |ui| {
+            section(ui, "Thermals");
+            if s.thermals.is_empty() {
+                note(ui, "No thermal zones reported.");
+            }
+            for t in &s.thermals {
+                kv(ui, &t.kind, format!("{:.1} \u{00B0}C", t.temp_c));
+            }
+        });
+    });
+    note(ui, "Read-only. System settings are set by the fleet's surface-tuning data, not by this app. Refreshes every second.");
+}
+
+// ---------- frame ----------
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll();
+        self.header(ctx);
+        self.save_bar(ctx);
+        let frame = egui::Frame::new().fill(CANVAS).inner_margin(Margin::same(SP_XL as i8));
+        egui::CentralPanel::default().frame(frame).show(ctx, |ui| match self.page {
+            Page::Modes => self.modes_page(ui),
+            Page::Tuning => {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| tuning_page(ui, &mut self.model.draft.tuning));
+            }
+            Page::System => {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| system_page(ui, &self.sys_source, &self.sys));
+            }
+        });
+        self.screenshot(ctx);
+        ctx.request_repaint_after(POLL);
+    }
+}
+
+impl App {
+    /// `FACET_SHOT=<file.png>`: after a few frames, save what the window shows and quit.
+    fn screenshot(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.shot.clone() else { return };
+        self.frames += 1;
+        if self.frames == 8 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+        }
+        let image = ctx.input(|i| {
+            i.raw.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(img) = image {
+            let [w, h] = img.size;
+            match image::save_buffer(&path, img.as_raw(), w as u32, h as u32, image::ColorType::Rgba8) {
+                Ok(()) => println!("screenshot {w}x{h} -> {}", path.display()),
+                Err(e) => eprintln!("screenshot failed: {e}"),
+            }
+            self.shot = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        ctx.request_repaint();
+    }
+}

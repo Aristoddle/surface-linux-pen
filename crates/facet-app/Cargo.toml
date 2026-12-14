@@ -1,0 +1,17 @@
+[package]
+name = "facet-app"
+description = "Facet settings app: edits facet.toml, shows the pen service status and read-only system info. Rust + egui."
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "facet"
+path = "src/main.rs"
+
+[dependencies]
+facet-core = { path = "../facet-core" }
+# Same eframe line as Koma's Linux shell (lanzone-reader/shells/linux).
+eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+# PNG encoding for the screenshot hook only.
+image = { version = "0.25", default-features = false, features = ["png"] }

@@ -1,0 +1,34 @@
+# facet-app fixtures
+
+Used by the unit tests and for running the app without pen hardware.
+
+| File | What it is |
+|---|---|
+| `status-healthy.json` | facetd alive, in Zoom mode, both devices grabbed. `written_ms` = 1797280000000. |
+| `status-stale.json` | Last written 10 minutes before the test clock: the service counts as not running. |
+| `status-config-error.json` | facetd alive, last reload failed (`config_error` set), top button asleep. |
+| `facet.toml` | A valid three-mode config (ink, zoom, precise). |
+| `sysroot/` | A small `/sys` + `/proc` tree shaped like joe-surface (values invented) for the System page. |
+
+The status fixtures carry fixed timestamps, so pin the clock when showing them:
+
+```sh
+cp crates/facet-app/fixtures/facet-sample.toml /tmp/facet-dev.toml
+FACET_NOW_MS=1797280003000 \
+FACET_STATUS=crates/facet-app/fixtures/status-healthy.json \
+FACET_CONFIG=/tmp/facet-dev.toml \
+FACET_SYSROOT=crates/facet-app/fixtures/sysroot \
+cargo run -p facet-app
+```
+
+Development switches (none are needed on the Surface):
+
+| Variable | Effect |
+|---|---|
+| `FACET_STATUS` | status file to read instead of `/run/facet/status.json` |
+| `FACET_CONFIG` | config file to edit instead of `~/.config/facet/facet.toml` |
+| `FACET_NOW_MS` | freeze the clock used for the 15 s freshness check |
+| `FACET_SYSROOT` | read the System page from this directory instead of `/`; the page labels it as fixture data |
+| `FACET_PAGE` | page to open: `modes`, `tuning`, `system` |
+| `FACET_SELECT` | mode to select on the Modes page |
+| `FACET_SHOT` | write a PNG of the window to this path after a few frames, then quit (window opens without taking focus) |

@@ -1,0 +1,26 @@
+version = 1
+default_mode = "ink"
+
+[tuning]
+scroll_mm_per_detent = 4.0
+zoom_mm_per_detent = 8.0
+drag_threshold_mm = 1.5
+natural_scroll = true
+
+[modes.ink]
+label = "Ink"
+side_drag = "scroll"
+top_double = { goto = "zoom" }
+top_single = { goto = "precise" }
+
+[modes.zoom]
+label = "Zoom"
+side_drag = "zoom"
+top_double = { goto = "ink" }
+timeout_s = 30
+
+[modes.precise]
+label = "Precise"
+side_drag = "passthrough"
+top_single = { goto = "ink" }
+timeout_s = 120

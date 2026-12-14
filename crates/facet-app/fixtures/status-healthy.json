@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "facetd_version": "0.1.0",
+  "written_ms": 1797280000000,
+  "mode": "zoom",
+  "mode_label": "Zoom",
+  "default_mode": "ink",
+  "stylus": { "node": "/dev/input/event20", "grabbed": true },
+  "top_button": { "node": "/dev/input/event23", "grabbed": true },
+  "config_path": "/home/joe/.config/facet/facet.toml",
+  "config_error": null,
+  "last_top": "top_double",
+  "frames": 48213,
+  "wheel_steps": 312
+}

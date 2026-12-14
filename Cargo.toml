@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/facet-core", "crates/facetd"]
+members = ["crates/facet-core", "crates/facetd", "crates/facet-app"]
 # The settings app (lanzone-studio) joins as "crates/facet-app" and depends on facet-core for every config type.
 
 [workspace.package]
