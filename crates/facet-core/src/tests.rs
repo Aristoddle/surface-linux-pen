@@ -79,6 +79,11 @@ fn side_drag_scrolls_and_never_clicks() {
     for i in 1..=20 {
         all.extend(frame(&mut e, &[(EV_ABS, ABS_Y, 100 + i * 10)], 3 + i as u64));
     }
+    let aims: Vec<_> = all.iter().filter_map(|o| if let Out::PointerTo { x, y } = o { Some((*x, *y)) } else { None }).collect();
+    assert_eq!(aims, vec![(100, 100)], "pointer aimed once, at the touch point, before any wheel");
+    let first_wheel = all.iter().position(|o| matches!(o, Out::Wheel { .. })).unwrap();
+    let aim_at = all.iter().position(|o| matches!(o, Out::PointerTo { .. })).unwrap();
+    assert!(aim_at < first_wheel, "aim precedes the first wheel step");
     let (v, h, ctrl) = wheel_sum(&all);
     assert!((v - 600).abs() <= 120, "~5 detents, got {v}");
     assert_eq!((h, ctrl), (0, false));

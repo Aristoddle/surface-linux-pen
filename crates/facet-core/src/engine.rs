@@ -59,6 +59,10 @@ pub enum Out {
     Stylus(Vec<Raw>),
     /// Hi-res wheel units; `ctrl` = hold Ctrl for this wheel step (zoom).
     Wheel { v: i32, h: i32, ctrl: bool },
+    /// Put the desktop's pointer at this stylus position (same units/ranges as the stylus) before wheeling.
+    /// Desktops deliver wheel events to the surface under the POINTER, not under the pen: without this, a pen
+    /// scroll lands wherever the mouse cursor was parked (Joe 2026-12-14: it switched browser tabs).
+    PointerTo { x: i32, y: i32 },
     ModeChanged { from: String, to: String, label: String, reason: &'static str },
 }
 
@@ -280,12 +284,15 @@ impl Engine {
 
     fn drag_motion(&self, d: &mut Drag) -> Vec<Out> {
         let (x, y) = (self.pen.x, self.pen.y);
+        let mut out = vec![];
         if !d.active {
             let (tx, ty) = self.mm(x - d.start.0, y - d.start.1);
             if (tx * tx + ty * ty).sqrt() < self.cfg.tuning.drag_threshold_mm {
-                return vec![];
+                return out;
             }
             d.active = true;
+            // Aim the wheel at where the pen first touched, and keep it there for the whole drag.
+            out.push(Out::PointerTo { x: d.start.0, y: d.start.1 });
         }
         let (dx, dy) = self.mm(x - d.last.0, y - d.last.1);
         d.last = (x, y);
@@ -304,10 +311,10 @@ impl Engine {
         let (iv, ih) = (d.rem_v.trunc() as i32, d.rem_h.trunc() as i32);
         d.rem_v -= iv as f64;
         d.rem_h -= ih as f64;
-        if iv == 0 && ih == 0 {
-            return vec![];
+        if iv != 0 || ih != 0 {
+            out.push(Out::Wheel { v: iv, h: ih, ctrl });
         }
-        vec![Out::Wheel { v: iv, h: ih, ctrl }]
+        out
     }
 
     /// The user held side and tapped without moving: give the desktop exactly that.
