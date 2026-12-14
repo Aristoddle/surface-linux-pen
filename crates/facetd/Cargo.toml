@@ -1,0 +1,11 @@
+[package]
+name = "facetd"
+description = "Facet pen service: grabs the Surface stylus and top button, runs facet-core's engine, re-emits via uinput."
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+facet-core = { path = "../facet-core" }
+evdev = "0.13"
+serde_json.workspace = true

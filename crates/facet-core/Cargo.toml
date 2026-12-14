@@ -1,0 +1,11 @@
+[package]
+name = "facet-core"
+description = "Facet's shared contract: config types, the pen gesture state machine, and the status snapshot. Pure: no I/O."
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true

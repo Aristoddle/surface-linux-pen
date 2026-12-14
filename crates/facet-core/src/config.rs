@@ -1,0 +1,179 @@
+//! `facet.toml`: the one config file the settings app edits and `facetd` reads (reloaded on change).
+//!
+//! Contract rules (both sides rely on them):
+//! - Unknown keys are rejected, so a typo never silently does nothing.
+//! - `Config::parse` validates every `goto` target; `facetd` keeps running the last valid config when a new file
+//!   fails to parse, and reports the error in `status.json`.
+//! - Safety rule enforced by the engine, not by config: in any mode other than `default_mode`, a top-button HOLD
+//!   always returns to `default_mode`, whatever the file says. A sticky mode can therefore never trap the pen.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub const CONFIG_VERSION: u32 = 1;
+
+/// What "hold the side button and move the pen in contact" does in a mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum DragAction {
+    /// Side button behaves as the hardware does (GNOME: right click / secondary button).
+    #[default]
+    Passthrough,
+    /// Drag the page: content follows the pen, vertical and horizontal.
+    Scroll,
+    /// Move up to zoom in, down to zoom out (Ctrl + wheel, which every GTK/Qt/browser app understands).
+    Zoom,
+}
+
+/// What a top-button gesture does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Trigger {
+    /// Switch to this mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goto: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Mode {
+    /// Short name shown in the HUD and the app, e.g. "Zoom".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub side_drag: DragAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_single: Option<Trigger>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_double: Option<Trigger>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_hold: Option<Trigger>,
+    /// Return to `default_mode` after this many seconds without pen activity. Ignored for the default mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_s: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Tuning {
+    /// Pen travel per wheel detent while scrolling.
+    pub scroll_mm_per_detent: f64,
+    /// Pen travel per wheel detent while zooming.
+    pub zoom_mm_per_detent: f64,
+    /// A side+tip contact that moves less than this is a click (side+tap), not a drag.
+    pub drag_threshold_mm: f64,
+    /// true: content follows the pen (touchscreen feel). false: wheel direction (pen down = scroll down).
+    pub natural_scroll: bool,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Tuning { scroll_mm_per_detent: 4.0, zoom_mm_per_detent: 8.0, drag_threshold_mm: 1.5, natural_scroll: true }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub version: u32,
+    pub default_mode: String,
+    #[serde(default)]
+    pub tuning: Tuning,
+    pub modes: BTreeMap<String, Mode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigError {
+    Toml(String),
+    Version(u32),
+    MissingDefaultMode(String),
+    UnknownGoto { mode: String, gesture: &'static str, target: String },
+    BadTuning(&'static str),
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConfigError::Toml(e) => write!(f, "facet.toml does not parse: {e}"),
+            ConfigError::Version(v) => write!(f, "facet.toml version {v} is not supported (want {CONFIG_VERSION})"),
+            ConfigError::MissingDefaultMode(m) => write!(f, "default_mode \"{m}\" has no [modes.{m}] table"),
+            ConfigError::UnknownGoto { mode, gesture, target } => {
+                write!(f, "[modes.{mode}] {gesture}.goto = \"{target}\" names no mode")
+            }
+            ConfigError::BadTuning(why) => write!(f, "[tuning] {why}"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+impl Config {
+    pub fn parse(text: &str) -> Result<Config, ConfigError> {
+        let cfg: Config = toml::from_str(text).map_err(|e| ConfigError::Toml(e.to_string()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn to_toml(&self) -> String {
+        toml::to_string_pretty(self).expect("Config always serializes")
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.version != CONFIG_VERSION {
+            return Err(ConfigError::Version(self.version));
+        }
+        if !self.modes.contains_key(&self.default_mode) {
+            return Err(ConfigError::MissingDefaultMode(self.default_mode.clone()));
+        }
+        for (name, m) in &self.modes {
+            for (gesture, t) in [("top_single", &m.top_single), ("top_double", &m.top_double), ("top_hold", &m.top_hold)] {
+                if let Some(Trigger { goto: Some(target) }) = t {
+                    if !self.modes.contains_key(target) {
+                        return Err(ConfigError::UnknownGoto { mode: name.clone(), gesture, target: target.clone() });
+                    }
+                }
+            }
+        }
+        let t = &self.tuning;
+        if !(t.scroll_mm_per_detent > 0.0 && t.zoom_mm_per_detent > 0.0) {
+            return Err(ConfigError::BadTuning("mm_per_detent values must be > 0"));
+        }
+        if !(t.drag_threshold_mm >= 0.0) {
+            return Err(ConfigError::BadTuning("drag_threshold_mm must be >= 0"));
+        }
+        Ok(())
+    }
+
+    pub fn mode(&self, name: &str) -> &Mode {
+        self.modes.get(name).or_else(|| self.modes.get(&self.default_mode)).expect("validated: default mode exists")
+    }
+}
+
+impl Default for Config {
+    /// Joe's mapping (2026-12-14): side+drag scrolls; top double-click toggles a sticky Zoom mode where side+drag zooms.
+    fn default() -> Self {
+        Config::parse(DEFAULT_TOML).expect("built-in default config is valid")
+    }
+}
+
+pub const DEFAULT_TOML: &str = r#"
+version = 1
+default_mode = "ink"
+
+[tuning]
+scroll_mm_per_detent = 4.0
+zoom_mm_per_detent = 8.0
+drag_threshold_mm = 1.5
+natural_scroll = true
+
+[modes.ink]
+label = "Ink"
+side_drag = "scroll"          # hold side + drag on the screen = scroll; side + tap (no drag) stays a right click
+top_double = { goto = "zoom" }
+
+[modes.zoom]
+label = "Zoom"
+side_drag = "zoom"            # hold side + drag up/down = zoom in/out
+top_double = { goto = "ink" }
+timeout_s = 30                # back to Ink after 30 s idle
+"#;
