@@ -31,13 +31,13 @@ CHECKS = [
     ("hover", "Hover the pen over the screen"),
     ("light", "Draw a light line"),
     ("hard", "Draw a line pressing hard"),
-    ("eraser", "Flip the pen and erase a line"),
+    ("eraser", "Flip the pen: drag the eraser up or right to zoom in"),
     ("side_tap", "Hold the side button and tap (right click)"),
     ("side_double", "Hovering, double-click the side button: Scroll mode"),
     ("scroll", "In Scroll mode, hold side and drag: the canvas follows"),
-    ("top_double", "Double-click the top button: Zoom mode"),
-    ("zoom", "In Zoom mode, hold side and drag up or down"),
-    ("top_hold", "Hold the top button: back to Click"),
+    ("draw", "Double-click side again: Draw mode, the eraser erases"),
+    ("erase", "In Draw mode, flip the pen and erase a line"),
+    ("top_double", "Top button, if its Bluetooth is awake: double-click"),
 ]
 
 LOG_DIR = os.path.expanduser("~/.local/state/facet")
@@ -144,7 +144,7 @@ def draw_canvas(_area, cr, w, h):
     if not S.strokes and not S.cur:
         text(cr, "Draw here", w / 2, h / 2 - 34, 54, TEXT, bold=True, alpha=0.9, align="center")
         text(cr, "Double-click the side button (pen hovering) to switch Click and Scroll.", w / 2, h / 2 + 22, 27, TEXT2, align="center")
-        text(cr, "In Scroll, hold side and drag. Top double-click is Zoom.", w / 2, h / 2 + 62, 27, TEXT2, align="center")
+        text(cr, "Flip the pen: drag the eraser up or right to zoom in, down or left to zoom out.", w / 2, h / 2 + 62, 27, TEXT2, align="center")
     # mode + zoom readout
     mode = S.live.get("mode", "")
     zoommode = mode in ("zoom", "scroll")
@@ -153,7 +153,7 @@ def draw_canvas(_area, cr, w, h):
     cr.set_font_size(24)
     tw = cr.text_extents(label).width
     rrect(cr, 24, h - 72, tw + 44, 48, 24)
-    cr.set_source_rgba(*rgb(AMBER if mode == 'zoom' else ACCENT if mode == 'scroll' else ELEV, 0.95))
+    cr.set_source_rgba(*rgb(AMBER if mode == 'zoom' else ACCENT if mode == 'scroll' else GREEN if mode == 'draw' else ELEV, 0.95))
     cr.fill()
     text(cr, label, 46, h - 39, 24, CANVAS if zoommode else TEXT, bold=True)
 
@@ -273,7 +273,7 @@ def erase_at(x, y):
     before = len(S.strokes)
     S.strokes = [s for s in S.strokes if not any((px - wx) ** 2 + (py - wy) ** 2 < r2 for px, py, _ in s["pts"])]
     if len(S.strokes) != before:
-        tick("eraser")
+        tick("erase")
 
 
 def stroke_begin(x, y, p, src="pen"):
@@ -308,15 +308,15 @@ def on_live(msg):
     if msg.get("mode") != prev.get("mode"):
         if msg.get("mode") == "scroll":
             tick("side_double")
+        if msg.get("mode") == "draw":
+            tick("draw")
     if msg["in_range"]:
         tick("hover")
     if msg["top_seq"] != prev.get("top_seq", 0) and msg.get("last_top"):
         g = msg["last_top"]
         S.top_pulse = (time.time(), {"top_single": "click", "top_double": "double-click", "top_hold": "hold"}.get(g, g))
-        if g == "top_double" and msg["mode"] == "zoom":
+        if g == "top_double":
             tick("top_double")
-        elif g == "top_hold" and prev.get("mode") == "zoom" and msg["mode"] != "zoom":
-            tick("top_hold")
     both, was = msg["side"] and msg["touching"], prev.get("side") and prev.get("touching")
     if both and not was:
         S.side_touch = (time.time(), S.scrolls)
@@ -414,8 +414,13 @@ def build(app):
     drag = Gtk.GestureDrag.new()  # mouse / touchpad fallback
 
     def not_pen(g):
+        # The stray line after erasing (18 of 18 eraser contacts on 2026-12-14) came from here: this mouse fallback
+        # also fired for the pen and started an ink stroke. An event that carries a pen tool is never a mouse.
+        ev = g.get_current_event()
+        if ev is not None and ev.get_device_tool() is not None:
+            return False
         d = g.get_current_event_device()
-        return not d or d.get_source() != Gdk.InputSource.PEN
+        return d is None or d.get_source() not in (Gdk.InputSource.PEN, Gdk.InputSource.TABLET_PAD)
 
     start = [0.0, 0.0]
 
@@ -455,8 +460,8 @@ def build(app):
             S.off[0] = px - (px - S.off[0]) * f
             S.off[1] = py - (py - S.off[1]) * f
             S.zoom = nz
-            if S.live.get("mode") == "zoom":
-                tick("zoom")
+            if S.live.get("eraser") and S.live.get("touching"):
+                tick("eraser")
         else:
             S.off[0] -= dx * PX_PER_DETENT
             S.off[1] -= dy * PX_PER_DETENT

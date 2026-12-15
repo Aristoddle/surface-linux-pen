@@ -42,6 +42,10 @@ pub struct Mode {
     pub label: Option<String>,
     #[serde(default)]
     pub side_drag: DragAction,
+    /// What dragging the ERASER end on the screen does. "passthrough" = erase, as the pen does by itself.
+    /// "zoom" = up or right zooms in, down or left zooms out (needs no Bluetooth, unlike the top button).
+    #[serde(default)]
+    pub eraser_drag: DragAction,
     /// Two quick side-button clicks while hovering (the pen never touches the screen).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub side_double: Option<Trigger>,
@@ -178,14 +182,21 @@ natural_scroll = true
 [modes.click]
 label = "Click"
 side_drag = "passthrough"          # side button = right click, as the pen does by itself
+eraser_drag = "zoom"               # eraser end on the screen: drag up/right = zoom in, down/left = zoom out
 side_double = { goto = "scroll" }  # double-click the side button (pen hovering) to switch to Scroll
 top_double = { goto = "zoom" }
 
 [modes.scroll]
 label = "Scroll"
 side_drag = "scroll"               # hold side + drag on the screen = scroll; side + tap is still a right click
-side_double = { goto = "click" }
+eraser_drag = "zoom"
+side_double = { goto = "draw" }    # side double-click cycles Click -> Scroll -> Draw -> Click
 top_double = { goto = "zoom" }
+
+[modes.draw]
+label = "Draw"
+side_drag = "passthrough"          # for drawing apps: the eraser erases, nothing is remapped
+side_double = { goto = "click" }
 
 [modes.zoom]
 label = "Zoom"

@@ -129,6 +129,8 @@ pub struct PenView {
 
 #[derive(Debug, Clone)]
 struct Drag {
+    /// Started by the eraser end: both axes count (up/right = in), and a motionless contact is dropped, not replayed.
+    eraser: bool,
     action: DragAction,
     start: (i32, i32),
     last: (i32, i32),
@@ -406,6 +408,9 @@ impl Engine {
                 return out;
             }
             // Tip lifted. A drag that never passed the threshold was a side+tap: replay it as one.
+            if d.eraser {
+                return out; // an eraser gesture never reaches the desktop, moved or not
+            }
             if !d.active {
                 out.extend(self.replay_side_tap(&rest));
                 self.side = if self.pen.side { Side::Forwarded } else { Side::Up };
@@ -420,11 +425,25 @@ impl Engine {
             if self.pending_click.take().is_some() {
                 out.extend(click()); // an earlier lone click is owed before this contact
             }
+            let eraser_action = mode.eraser_drag;
+            if rubber && eraser_action != DragAction::Passthrough {
+                self.drag = Some(Drag {
+                    eraser: true,
+                    action: eraser_action,
+                    start: (self.pen.x, self.pen.y),
+                    last: (self.pen.x, self.pen.y),
+                    active: false,
+                    rem_v: 0.0,
+                    rem_h: 0.0,
+                });
+                return out;
+            }
             let side_pressed_now = rest.iter().any(|e| e.kind == EV_KEY && e.code == BTN_STYLUS && e.value != 0);
             let side_held = self.side == Side::Withheld || side_pressed_now;
             if action != DragAction::Passthrough && !rubber && self.pen.side && side_held {
                 self.side = Side::Withheld;
                 self.drag = Some(Drag {
+                    eraser: false,
                     action,
                     start: (self.pen.x, self.pen.y),
                     last: (self.pen.x, self.pen.y),
@@ -520,6 +539,8 @@ impl Engine {
             // Pen moves right -> content moves right -> scroll left (negative REL_HWHEEL).
             DragAction::Scroll => (sign * dy / t.scroll_mm_per_detent, -sign * dx / t.scroll_mm_per_detent, false),
             // Pen up = zoom in = Ctrl + wheel up.
+            // The eraser end has no "held" button, so both axes count: up or right = in, down or left = out.
+            DragAction::Zoom if d.eraser => ((dx - dy) / t.zoom_mm_per_detent, 0.0, true),
             DragAction::Zoom => (-dy / t.zoom_mm_per_detent, 0.0, true),
             DragAction::Passthrough => (0.0, 0.0, false),
         };
