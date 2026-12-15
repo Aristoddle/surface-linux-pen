@@ -79,6 +79,11 @@ pub enum Out {
     /// Desktops deliver wheel events to the surface under the POINTER, not under the pen: without this, a pen
     /// scroll lands wherever the mouse cursor was parked (Joe 2026-12-14: it switched browser tabs).
     PointerTo { x: i32, y: i32 },
+    /// Press these keys in order, then release them in reverse (a user-bound chord).
+    Chord(Vec<u16>),
+    /// Something for the desktop session to do as the user: open a Facet window and/or run a command.
+    /// facetd publishes it on the live feed; it never starts programs itself.
+    Session { open: Option<String>, run: Option<String> },
     /// A scroll/zoom drag that produced wheel steps has ended (the contact lifted): release anything held for it.
     DragEnd,
     ModeChanged { from: String, to: String, label: String, reason: &'static str },
@@ -257,24 +262,38 @@ impl Engine {
         vec![Out::ModeChanged { from, label: self.label(&to), to, reason }]
     }
 
+    /// Everything a bound gesture does: chord, session request, then the mode switch.
+    fn fire(&mut self, t: Option<Trigger>, reason: &'static str) -> Vec<Out> {
+        let Some(t) = t else { return vec![] };
+        let mut out = vec![];
+        if let Some(Ok(codes)) = t.keys.as_deref().map(crate::keys::parse_chord) {
+            out.push(Out::Chord(codes));
+        }
+        if t.open.is_some() || t.run.is_some() {
+            out.push(Out::Session { open: t.open, run: t.run });
+        }
+        if let Some(to) = t.goto {
+            out.extend(self.switch(to, reason));
+        }
+        out
+    }
+
     /// A top-button gesture arrived.
     pub fn on_top(&mut self, g: Top, now_ms: u64) -> Vec<Out> {
         self.last_activity_ms = now_ms;
-        let default = self.cfg.default_mode.clone();
-        // Safety rule: outside the default mode, HOLD always goes home.
-        if g == Top::Hold && self.mode != default {
-            return self.switch(default, "top_hold-home");
-        }
         let m = self.cfg.mode(&self.mode);
         let t = match g {
             Top::Single => &m.top_single,
             Top::Double => &m.top_double,
             Top::Hold => &m.top_hold,
-        };
-        match t.clone() {
-            Some(Trigger { goto: Some(to), .. }) => self.switch(to, g.name()),
-            _ => vec![],
         }
+        .clone();
+        // An unbound HOLD outside the default mode goes home, so there is always a way back.
+        if t.is_none() && g == Top::Hold && self.mode != self.cfg.default_mode {
+            let home = self.cfg.default_mode.clone();
+            return self.switch(home, "top_hold-home");
+        }
+        self.fire(t, g.name())
     }
 
     /// Clock tick: settles a pending tool change, releases a lone hover click, applies a mode's idle timeout.
@@ -559,10 +578,7 @@ impl Engine {
         }
         if let Some(t1) = self.pending_click.take() {
             if self.side_press_ms.saturating_sub(t1) <= SIDE_DOUBLE_GAP_MS {
-                return match bound {
-                    Some(Trigger { goto: Some(to), .. }) => self.switch(to, "side_double"),
-                    _ => vec![],
-                };
+                return self.fire(bound, "side_double");
             }
             self.pending_click = Some(now);
             return one(!full); // the earlier click stood alone

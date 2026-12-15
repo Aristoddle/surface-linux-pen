@@ -4,7 +4,7 @@ Wacom-grade behaviour for the Surface Pen on Linux ([linux-surface](https://gith
 kernel + `iptsd`, GNOME on Wayland). Built and measured on a Surface Laptop 1.
 
 Out of the box the pen draws and right-clicks. Facet adds a **Nav** mode (the tip pans, the side button zooms),
-aims scroll and zoom at the pen, stretches this pen's narrow pressure range to the full range, and settles the
+aims scroll and zoom at the pen, lets you bind the pen's buttons to keys, commands or modes, stretches this pen's narrow pressure range to the full range, and settles the
 pen/eraser flicker.
 
 **How the pen behaves and why: [`docs/PEN.md`](docs/PEN.md).**
@@ -25,3 +25,5 @@ python3 -I gym/gym.py --selftest out.png # the gym, headless
 ```
 
 Stopping `facetd@<user>.service` gives the plain pen back.
+
+Built on linux-surface, iptsd, libwacom, libinput and others: see [`docs/FOUNDATIONS.md`](docs/FOUNDATIONS.md). MIT licensed.

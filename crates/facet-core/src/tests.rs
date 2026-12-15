@@ -79,8 +79,8 @@ fn default_config_is_joes_mapping() {
     let c = Config::default();
     assert_eq!(c.default_mode, "click");
     assert_eq!(c.modes["click"].side_drag, DragAction::Passthrough);
-    assert_eq!(c.modes["click"].side_double, Some(Trigger { goto: Some("nav".into()), open: None }));
-    assert_eq!(c.modes["click"].top_double, Some(Trigger { goto: None, open: Some("panel".into()) }));
+    assert_eq!(c.modes["click"].side_double, Some(Trigger { goto: Some("nav".into()), ..Default::default() }));
+    assert_eq!(c.modes["click"].top_double, Some(Trigger { open: Some("panel".into()), ..Default::default() }));
     assert_eq!(c.modes["nav"].tip_drag, DragAction::Scroll);
     assert_eq!(c.modes["nav"].side_drag, DragAction::Zoom);
     assert_eq!(c.modes["nav"].eraser_drag, DragAction::Zoom);
@@ -432,10 +432,12 @@ fn nav_side_swipe_zooms_and_side_double_or_top_hold_returns_to_click() {
     side_click(&mut e, 5000);
     side_click(&mut e, 5250);
     assert_eq!(e.mode(), "nav");
-    e.on_top(Top::Hold, 6000);
-    assert_eq!(e.mode(), "click", "top hold is the escape from anywhere");
-    assert!(e.on_top(Top::Double, 7000).is_empty(), "top double opens the panel: a session matter, not a mode change");
-    assert_eq!(e.mode(), "click");
+    assert_eq!(
+        e.on_top(Top::Double, 7000),
+        vec![Out::Session { open: Some("panel".into()), run: None }],
+        "top double asks the session to open the panel; the mode does not change"
+    );
+    assert_eq!(e.mode(), "nav");
 }
 
 #[test]
@@ -474,4 +476,44 @@ fn click_mode_single_hover_side_click_is_a_right_click_after_the_double_click_wi
     // side + touching the screen is never delayed
     frame(&mut e, &[(EV_KEY, BTN_STYLUS, 1)], 3000);
     assert_eq!(stylus_keys(&frame(&mut e, &[(EV_KEY, BTN_TOUCH, 1)], 3100)), vec![(BTN_STYLUS, 1), (BTN_TOUCH, 1)]);
+}
+
+// ---- user bindings (Joe 2026-12-14: "allow users to map their own actions/macros/commands/keys")
+
+const BINDINGS: &str = r#"
+version = 1
+default_mode = "click"
+[modes.click]
+side_double = { goto = "nav", keys = "ctrl+shift+s" }
+top_single = { run = "notify-send hello" }
+top_hold = { keys = "Print" }
+[modes.nav]
+tip_drag = "scroll"
+side_double = { goto = "click" }
+"#;
+
+#[test]
+fn a_gesture_can_press_keys_run_a_command_and_switch_mode() {
+    let mut e = Engine::new(Config::parse(BINDINGS).unwrap(), G, 0);
+    assert_eq!(e.on_top(Top::Hold, 10), vec![Out::Chord(vec![99])], "Print");
+    assert_eq!(e.on_top(Top::Single, 20), vec![Out::Session { open: None, run: Some("notify-send hello".into()) }]);
+    hover(&mut e, 100, 100);
+    side_click(&mut e, 1000);
+    let out = side_click(&mut e, 1250);
+    assert_eq!(out[0], Out::Chord(vec![29, 42, 31]), "ctrl+shift+s, in press order");
+    assert_eq!(e.mode(), "nav");
+    // In a mode where HOLD is unbound it is still the way home.
+    e.on_top(Top::Hold, 3000);
+    assert_eq!(e.mode(), "click");
+}
+
+#[test]
+fn key_names_parse_and_bad_ones_are_rejected_with_the_offending_part() {
+    use crate::keys::parse_chord;
+    assert_eq!(parse_chord("Ctrl+Alt+Delete").unwrap(), vec![29, 56, 111]);
+    assert_eq!(parse_chord("super+F5").unwrap(), vec![125, 63]);
+    assert_eq!(parse_chord("F20").unwrap(), vec![190]);
+    assert_eq!(parse_chord("ctrl+nope"), Err("nope".to_string()));
+    let bad = BINDINGS.replace("\"Print\"", "\"Prnt\"");
+    assert!(matches!(Config::parse(&bad), Err(ConfigError::BadKeys { part, .. }) if part == "Prnt"));
 }

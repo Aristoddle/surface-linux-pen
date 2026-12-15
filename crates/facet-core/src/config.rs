@@ -25,17 +25,30 @@ pub enum DragAction {
     Zoom,
 }
 
-/// What a top-button gesture does.
+/// What a button gesture does. Any combination may be set; they fire together.
+///
+/// ```toml
+/// top_hold   = { keys = "Print" }                 # press a key chord
+/// top_single = { run = "flatpak run com.github.flxzt.rnote" }   # start a program, as you
+/// top_double = { open = "panel" }                 # open a Facet window
+/// side_double = { goto = "nav" }                  # switch mode
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Trigger {
     /// Switch to this mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goto: Option<String>,
-    /// Ask the desktop session to open something ("panel" = the pen panel). facetd only reports the gesture on
-    /// the live feed; `facet-session`, running as the user, reads this and does the opening.
+    /// Press and release a key chord, e.g. "ctrl+shift+s" or "Print" (names: `keys::parse_chord`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<String>,
+    /// Open a Facet window in the desktop session ("panel" = the pen panel).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open: Option<String>,
+    /// Run this command line in the desktop session, as the user (never as root: facetd only reports it on the
+    /// live feed, and `facet-session` runs it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -131,6 +144,7 @@ pub enum ConfigError {
     Version(u32),
     MissingDefaultMode(String),
     UnknownGoto { mode: String, gesture: &'static str, target: String },
+    BadKeys { mode: String, gesture: &'static str, part: String },
     BadTuning(&'static str),
 }
 
@@ -142,6 +156,9 @@ impl std::fmt::Display for ConfigError {
             ConfigError::MissingDefaultMode(m) => write!(f, "default_mode \"{m}\" has no [modes.{m}] table"),
             ConfigError::UnknownGoto { mode, gesture, target } => {
                 write!(f, "[modes.{mode}] {gesture}.goto = \"{target}\" names no mode")
+            }
+            ConfigError::BadKeys { mode, gesture, part } => {
+                write!(f, "modes.{mode}.{gesture}: `{part}` is not a key (examples: \"ctrl+shift+s\", \"Print\", \"super+F5\")")
             }
             ConfigError::BadTuning(why) => write!(f, "[tuning] {why}"),
         }
@@ -175,9 +192,15 @@ impl Config {
                 ("top_double", &m.top_double),
                 ("top_hold", &m.top_hold),
             ] {
-                if let Some(Trigger { goto: Some(target), .. }) = t {
+                let Some(t) = t else { continue };
+                if let Some(target) = &t.goto {
                     if !self.modes.contains_key(target) {
                         return Err(ConfigError::UnknownGoto { mode: name.clone(), gesture, target: target.clone() });
+                    }
+                }
+                if let Some(chord) = &t.keys {
+                    if let Err(part) = crate::keys::parse_chord(chord) {
+                        return Err(ConfigError::BadKeys { mode: name.clone(), gesture, part });
                     }
                 }
             }
@@ -225,13 +248,17 @@ pressure_ceiling = 0.80            # a firm press -> full pressure
 pressure_gamma = 1.0               # <1 softer tip, >1 firmer
 
 # Two modes. Double-click the SIDE button (pen hovering) to switch; no pen flip needed.
-# Top (eraser) button: double-click opens the pen panel, hold always returns to Click. top_single is free.
+# Top (eraser) button: double-click opens the pen panel, hold takes a screenshot (GNOME's screenshot UI).
+# Every gesture (side_double, top_single, top_double, top_hold) can be bound to any mix of:
+#   goto = "mode"   keys = "ctrl+shift+s"   run = "any command"   open = "panel"
+# top_single is free.
 
 [modes.click]
 label = "Click"
 side_drag = "passthrough"          # side button = right click under the pen
 side_double = { goto = "nav" }
 top_double = { open = "panel" }
+top_hold = { keys = "Print" }
 
 [modes.nav]
 label = "Nav"
@@ -240,4 +267,5 @@ side_drag = "zoom"                 # hold side: swipe up = zoom in, down = zoom 
 eraser_drag = "zoom"               # the eraser end zooms too: up/right = in, down/left = out
 side_double = { goto = "click" }
 top_double = { open = "panel" }
+top_hold = { keys = "Print" }
 "#;

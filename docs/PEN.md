@@ -21,14 +21,33 @@ Nav is a full switch, like Photoshop's hand tool: use the touchscreen or trackpa
 
 Needs the pen's Bluetooth link; everything above does not.
 
-| Gesture | Does |
+| Gesture | Does (default) |
 |---|---|
-| Double-click | opens the pen panel (pen state and this cheat sheet's checklist) |
-| Hold | back to Click, from anywhere |
+| Double-click | opens the pen panel (pen state and the checklist) |
+| Hold | takes a screenshot: presses `Print`, which opens GNOME's screenshot UI |
 | Single click | free |
 
 The pen hangs up its Bluetooth link after about two minutes idle. The next click wakes it quickly unless the pen
 has been away for about 15 minutes or out of range. The panel shows "Top button: asleep" while the link is down.
+
+## Make the buttons yours
+
+Four gestures can be bound, per mode, in `~/.config/facet/facet.toml`: `side_double`, `top_single`, `top_double`,
+`top_hold`. Each takes any mix of four actions, which fire together:
+
+| Action | Example | Done by |
+|---|---|---|
+| `keys` | `top_hold = { keys = "ctrl+shift+s" }` | facetd, through a virtual keyboard ("Facet Keys") |
+| `run` | `top_single = { run = "flatpak run com.github.flxzt.rnote" }` | `facet-session`, as you, never as root |
+| `open` | `top_double = { open = "panel" }` | `facet-session` |
+| `goto` | `side_double = { goto = "nav" }` | facetd (mode switch) |
+
+Key names: `ctrl shift alt super`, letters, digits, `F1`..`F24`, `Print Esc Tab Enter Space Backspace Delete Insert
+Home End PageUp PageDown Up Down Left Right`, `VolumeUp VolumeDown Mute PlayPause Next Previous`. A name that is
+not a key is rejected when the file is saved, and the service keeps the previous config and says which part.
+
+If `top_hold` is unbound in a mode other than the default, it returns to the default mode, so there is always a
+way back.
 
 ## Why it is this way (measured, so we do not relitigate)
 

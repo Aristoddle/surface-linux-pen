@@ -27,6 +27,14 @@ pub struct PenLive {
     /// The pen's Bluetooth link (top button only) is up. False while the pen sleeps: one top click wakes it.
     #[serde(default)]
     pub top_connected: bool,
+    /// A request for the desktop session, from a gesture bound to `open` / `run`. `session_seq` increases by
+    /// one per request; `facet-session` acts when it sees the number go up.
+    #[serde(default)]
+    pub session_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_open: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_run: Option<String>,
 }
 
 impl PenLive {

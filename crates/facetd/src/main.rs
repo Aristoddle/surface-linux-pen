@@ -28,6 +28,7 @@ const STYLUS_PREFIX: &str = "IPTSD Virtual Stylus";
 const TOP_NAME: &str = "Surface Pen Keyboard";
 const CLONE_NAME: &str = "Facet Stylus";
 const POINTER_NAME: &str = "Facet Pointer";
+const KEYS_NAME: &str = "Facet Keys";
 
 enum Msg {
     StylusAttached { node: String, abs: Vec<(AbsoluteAxisCode, AbsInfo)>, keys: Vec<KeyCode>, props: Vec<PropType> },
@@ -190,6 +191,13 @@ fn build_pointer(abs: &[(AbsoluteAxisCode, AbsInfo)]) -> std::io::Result<Virtual
         }
     }
     b.build()
+}
+
+/// A plain keyboard for user-bound chords (`keys = "ctrl+shift+s"`).
+fn build_keyboard() -> std::io::Result<VirtualDevice> {
+    let mut keys = AttributeSet::<KeyCode>::new();
+    facet_core::keys::all_codes().into_iter().for_each(|c| keys.insert(KeyCode::new(c)));
+    VirtualDevice::builder()?.name(&vname(KEYS_NAME)).with_keys(&keys)?.build()
 }
 
 struct Wheel {
@@ -361,6 +369,8 @@ fn main() {
     let mut pointer: Option<VirtualDevice> = None;
     let mut wheel = Wheel { acc_v: 0, acc_h: 0 };
     let mut ctrl_down = false;
+    let mut keyboard: Option<VirtualDevice> = if grab { build_keyboard().map_err(|e| log(format!("cannot create {KEYS_NAME}: {e}"))).ok() } else { None };
+    let (mut session_seq, mut session_open, mut session_run) = (0u64, None::<String>, None::<String>);
     let mut status = Status {
         version: facet_core::status::STATUS_VERSION,
         facetd_version: env!("CARGO_PKG_VERSION").into(),
@@ -512,6 +522,25 @@ fn main() {
                         log(format!("would wheel v={v} h={h} ctrl={ctrl}"));
                     }
                 }
+                Out::Chord(codes) => {
+                    let key = EventType::KEY.0;
+                    match keyboard.as_mut() {
+                        Some(k) => {
+                            let down: Vec<InputEvent> = codes.iter().map(|c| InputEvent::new(key, *c, 1)).collect();
+                            let up: Vec<InputEvent> = codes.iter().rev().map(|c| InputEvent::new(key, *c, 0)).collect();
+                            if let Err(e) = k.emit(&down).and_then(|_| k.emit(&up)) {
+                                log(format!("chord not sent: {e}"));
+                            }
+                        }
+                        None => log(format!("would press keys {codes:?}")),
+                    }
+                }
+                Out::Session { open, run } => {
+                    session_seq += 1;
+                    session_open = open;
+                    session_run = run;
+                    live_force = true;
+                }
                 Out::DragEnd => {
                     if ctrl_down {
                         if let Some(p) = pointer.as_mut() {
@@ -565,6 +594,9 @@ fn main() {
                 last_top: status.last_top.clone(),
                 top_seq,
                 top_connected: status.top_button.node.is_some(),
+                session_seq,
+                session_open: session_open.clone(),
+                session_run: session_run.clone(),
             }
             .to_line();
             if let Ok(mut c) = clients.lock() {
