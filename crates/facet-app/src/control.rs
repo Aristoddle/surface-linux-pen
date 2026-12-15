@@ -884,7 +884,7 @@ mod tests {
         assert_eq!(parse_is_enabled(&word("enabled")), Some(true));
         assert_eq!(parse_is_enabled(&word("disabled")), Some(false));
         assert_eq!(parse_is_enabled(&word("static")), None);
-        let mut c = Control::new(unit_name("joe"));
+        let mut c = Control::new(unit_name("user"));
         c.apply(Event::Polled(Ok(word("active"))));
         assert_eq!(c.boot_toggle_verb(), None, "unknown until is-enabled answers");
         c.apply(Event::BootPolled(Ok(word("disabled"))));
@@ -902,8 +902,8 @@ mod tests {
 
     #[test]
     fn boot_verbs_are_systemctl_enable_and_disable() {
-        assert_eq!(verb_args(Verb::Enable, "facetd@joe.service"), vec!["enable", "facetd@joe.service"]);
-        assert_eq!(verb_args(Verb::Disable, "facetd@joe.service"), vec!["disable", "facetd@joe.service"]);
+        assert_eq!(verb_args(Verb::Enable, "facetd@user.service"), vec!["enable", "facetd@user.service"]);
+        assert_eq!(verb_args(Verb::Disable, "facetd@user.service"), vec!["disable", "facetd@user.service"]);
         assert!(Verb::Enable.is_boot() && !Verb::Start.is_boot());
     }
 }
