@@ -42,6 +42,11 @@ pub struct Mode {
     pub label: Option<String>,
     #[serde(default)]
     pub side_drag: DragAction,
+    /// What dragging the TIP on the screen does with no button held. "passthrough" = the pen clicks and draws.
+    /// "scroll" = a full mode switch, like Photoshop's hand tool: the tip only pans and never clicks, and side
+    /// taps are swallowed too. Use the touchscreen or trackpad to click while in such a mode.
+    #[serde(default)]
+    pub tip_drag: DragAction,
     /// What dragging the ERASER end on the screen does. "passthrough" = erase, as the pen does by itself.
     /// "zoom" = up or right zooms in, down or left zooms out (needs no Bluetooth, unlike the top button).
     #[serde(default)]
@@ -195,8 +200,8 @@ impl Config {
 }
 
 impl Default for Config {
-    /// Joe's mapping (2026-12-14): the side button is a plain click until you double-click it (in hover), which
-    /// switches to Scroll (side + drag scrolls); double-click again to go back. Top double-click toggles Zoom.
+    /// Joe's mapping (2026-12-14): Click, and one Nav mode (tip pans, side + swipe zooms) toggled by double-clicking
+    /// the top button. A full mode switch: Nav never clicks.
     fn default() -> Self {
         Config::parse(DEFAULT_TOML).expect("built-in default config is valid")
     }
@@ -215,23 +220,18 @@ pressure_floor = 0.16              # lightest contact this pen reports (fraction
 pressure_ceiling = 0.80            # a firm press -> full pressure
 pressure_gamma = 1.0               # <1 softer tip, >1 firmer
 
+# Two modes, switched by double-clicking the top (eraser) button. Top hold always returns to Click.
+# Unbound and free: top_single, side_double.
+
 [modes.click]
 label = "Click"
-side_drag = "passthrough"          # side button = right click, as the pen does by itself
-side_double = { goto = "scroll" }  # double-click the side button (pen hovering) to switch to Scroll
-top_double = { goto = "zoom" }
+side_drag = "passthrough"          # side button = right click under the pen, instantly
+top_double = { goto = "nav" }
 
-[modes.scroll]
-label = "Scroll"
-side_drag = "scroll"               # hold side + drag on the screen = scroll; side + tap is still a right click
-side_double = { goto = "click" }
-top_double = { goto = "zoom" }
-
-[modes.zoom]
-label = "Zoom"
-side_drag = "zoom"                 # hold side + drag up/down = zoom in/out
-eraser_drag = "zoom"               # or flip the pen: drag the eraser up/right = in, down/left = out
-side_double = { goto = "click" }
+[modes.nav]
+label = "Nav"
+tip_drag = "scroll"                # the tip pans the page and never clicks
+side_drag = "zoom"                 # hold side: swipe up = zoom in, down = zoom out
+eraser_drag = "zoom"               # the eraser end zooms too: up/right = in, down/left = out
 top_double = { goto = "click" }
-timeout_s = 30                     # back to Click after 30 s idle
 "#;

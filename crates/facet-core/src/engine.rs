@@ -129,8 +129,10 @@ pub struct PenView {
 
 #[derive(Debug, Clone)]
 struct Drag {
-    /// Started by the eraser end: both axes count (up/right = in), and a motionless contact is dropped, not replayed.
+    /// Started by the eraser end: both axes count (up/right = in).
     eraser: bool,
+    /// A contact that never moves is dropped, not replayed as a tap (eraser gestures, and full-switch modes).
+    swallow_tap: bool,
     action: DragAction,
     start: (i32, i32),
     last: (i32, i32),
@@ -404,7 +406,8 @@ impl Engine {
         let rubber = self.tool == Some(Tool::Rubber);
         let mode = self.cfg.mode(&self.mode);
         let action = mode.side_drag;
-        let hold_side = (action != DragAction::Passthrough || mode.side_double.is_some()) && !rubber;
+        let full_switch = mode.tip_drag != DragAction::Passthrough;
+        let hold_side = (action != DragAction::Passthrough || mode.side_double.is_some() || full_switch) && !rubber;
 
         // 1. Ongoing drag: swallow everything until the tip lifts.
         if let Some(mut d) = self.drag.take() {
@@ -419,6 +422,10 @@ impl Engine {
             // Tip lifted. A drag that never passed the threshold was a side+tap: replay it as one.
             if d.eraser {
                 return out; // an eraser gesture never reaches the desktop, moved or not
+            }
+            if !d.active && d.swallow_tap {
+                self.side = if self.pen.side { Side::Consumed } else { Side::Up };
+                return out;
             }
             if !d.active {
                 out.extend(self.replay_side_tap(&rest));
@@ -438,6 +445,7 @@ impl Engine {
             if rubber && eraser_action != DragAction::Passthrough {
                 self.drag = Some(Drag {
                     eraser: true,
+                    swallow_tap: true,
                     action: eraser_action,
                     start: (self.pen.x, self.pen.y),
                     last: (self.pen.x, self.pen.y),
@@ -453,6 +461,7 @@ impl Engine {
                 self.side = Side::Withheld;
                 self.drag = Some(Drag {
                     eraser: false,
+                    swallow_tap: full_switch,
                     action,
                     start: (self.pen.x, self.pen.y),
                     last: (self.pen.x, self.pen.y),
@@ -461,6 +470,20 @@ impl Engine {
                     rem_h: 0.0,
                 });
                 return out; // hold the frame back until we know click vs drag
+            }
+            if full_switch && !rubber {
+                // Hand-tool mode: the bare tip pans. Nothing of this contact reaches the desktop.
+                self.drag = Some(Drag {
+                    eraser: false,
+                    swallow_tap: true,
+                    action: mode.tip_drag,
+                    start: (self.pen.x, self.pen.y),
+                    last: (self.pen.x, self.pen.y),
+                    active: false,
+                    rem_v: 0.0,
+                    rem_h: 0.0,
+                });
+                return out;
             }
             if self.side == Side::Withheld {
                 // Side was held back in hover and this is a plain side+contact: deliver the press first.
@@ -507,6 +530,9 @@ impl Engine {
     /// The side button was released in hover without ever touching: a click, or half of a double-click.
     fn hover_release(&mut self, now: u64) -> Vec<Out> {
         let bound = self.cfg.mode(&self.mode).side_double.clone();
+        if bound.is_none() && self.cfg.mode(&self.mode).tip_drag != DragAction::Passthrough {
+            return vec![]; // full-switch mode: the pen never clicks
+        }
         let quick = now.saturating_sub(self.side_press_ms) <= SIDE_CLICK_MAX_MS;
         if !quick || bound.is_none() {
             let mut out = if self.pending_click.take().is_some() { click() } else { vec![] };

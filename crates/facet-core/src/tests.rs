@@ -17,6 +17,30 @@ top_double = { goto = "ink" }
 timeout_s = 30
 "#;
 
+/// The side-double-click mapping (Click <-> Scroll, top double = Zoom with eraser zoom): kept as a supported config.
+const SIDE_DOUBLE: &str = r#"
+version = 1
+default_mode = "click"
+[modes.click]
+side_drag = "passthrough"
+side_double = { goto = "scroll" }
+top_double = { goto = "zoom" }
+[modes.scroll]
+side_drag = "scroll"
+side_double = { goto = "click" }
+top_double = { goto = "zoom" }
+[modes.zoom]
+side_drag = "zoom"
+eraser_drag = "zoom"
+side_double = { goto = "click" }
+top_double = { goto = "click" }
+timeout_s = 30
+"#;
+
+fn eng_sd() -> Engine {
+    Engine::new(Config::parse(SIDE_DOUBLE).unwrap(), G, 0)
+}
+
 fn eng() -> Engine {
     Engine::new(Config::parse(SCROLL_FIRST).unwrap(), G, 0)
 }
@@ -55,21 +79,21 @@ fn default_config_is_joes_mapping() {
     let c = Config::default();
     assert_eq!(c.default_mode, "click");
     assert_eq!(c.modes["click"].side_drag, DragAction::Passthrough);
-    assert_eq!(c.modes["click"].side_double, Some(Trigger { goto: Some("scroll".into()) }));
-    assert_eq!(c.modes["scroll"].side_drag, DragAction::Scroll);
-    assert_eq!(c.modes["click"].eraser_drag, DragAction::Passthrough);
-    assert_eq!(c.modes["zoom"].eraser_drag, DragAction::Zoom);
-    assert_eq!(c.modes["zoom"].side_drag, DragAction::Zoom);
-    assert_eq!(c.modes["zoom"].timeout_s, Some(30));
+    assert_eq!(c.modes["click"].side_double, None);
+    assert_eq!(c.modes["click"].top_double, Some(Trigger { goto: Some("nav".into()) }));
+    assert_eq!(c.modes["nav"].tip_drag, DragAction::Scroll);
+    assert_eq!(c.modes["nav"].side_drag, DragAction::Zoom);
+    assert_eq!(c.modes["nav"].eraser_drag, DragAction::Zoom);
+    assert_eq!(c.modes["nav"].timeout_s, None, "a full mode switch stays until you leave it");
     // round-trips through TOML unchanged (the app writes what facetd reads)
     assert_eq!(Config::parse(&c.to_toml()).unwrap(), c);
 }
 
 #[test]
 fn config_rejects_unknown_goto_and_unknown_keys() {
-    let bad = DEFAULT_TOML.replace("side_double = { goto = \"scroll\" }", "side_double = { goto = \"scrol\" }");
+    let bad = DEFAULT_TOML.replace("top_double = { goto = \"nav\" }", "top_double = { goto = \"nva\" }");
     assert!(matches!(Config::parse(&bad), Err(ConfigError::UnknownGoto { .. })));
-    let typo = DEFAULT_TOML.replace("side_drag = \"scroll\"", "side_drga = \"scroll\"");
+    let typo = DEFAULT_TOML.replace("side_drag = \"zoom\"", "side_drga = \"zoom\"");
     assert_ne!(typo, DEFAULT_TOML);
     assert_ne!(bad, DEFAULT_TOML);
     assert!(matches!(Config::parse(&typo), Err(ConfigError::Toml(_))));
@@ -239,7 +263,7 @@ fn side_click(e: &mut Engine, t: u64) -> Vec<Out> {
 
 #[test]
 fn side_double_click_in_hover_cycles_click_scroll_draw_and_clicks_nothing() {
-    let mut e = Engine::new(Config::default(), G, 0);
+    let mut e = eng_sd();
     assert_eq!(e.mode(), "click");
     hover(&mut e, 100, 100);
     let mut out = side_click(&mut e, 1000);
@@ -255,7 +279,7 @@ fn side_double_click_in_hover_cycles_click_scroll_draw_and_clicks_nothing() {
 
 #[test]
 fn a_single_hover_click_is_delivered_once_the_double_click_window_closes() {
-    let mut e = Engine::new(Config::default(), G, 0);
+    let mut e = eng_sd();
     hover(&mut e, 100, 100);
     let out = side_click(&mut e, 1000);
     assert!(stylus_keys(&out).is_empty(), "held back while a second click could still come");
@@ -267,7 +291,7 @@ fn a_single_hover_click_is_delivered_once_the_double_click_window_closes() {
 
 #[test]
 fn click_mode_side_plus_contact_is_a_plain_right_click_with_no_delay() {
-    let mut e = Engine::new(Config::default(), G, 0);
+    let mut e = eng_sd();
     hover(&mut e, 100, 100);
     assert!(stylus_keys(&frame(&mut e, &[(EV_KEY, BTN_STYLUS, 1)], 1000)).is_empty());
     let down = frame(&mut e, &[(EV_KEY, BTN_TOUCH, 1)], 1200);
@@ -280,7 +304,7 @@ fn click_mode_side_plus_contact_is_a_plain_right_click_with_no_delay() {
 
 #[test]
 fn slow_side_presses_are_two_clicks_not_a_double() {
-    let mut e = Engine::new(Config::default(), G, 0);
+    let mut e = eng_sd();
     hover(&mut e, 100, 100);
     let mut out = frame(&mut e, &[(EV_KEY, BTN_STYLUS, 1)], 1000);
     out.extend(frame(&mut e, &[(EV_KEY, BTN_STYLUS, 0)], 1800)); // 800 ms press: a deliberate click
@@ -292,7 +316,7 @@ fn slow_side_presses_are_two_clicks_not_a_double() {
 
 #[test]
 fn eraser_drag_zooms_on_both_axes_and_never_erases() {
-    let mut e = Engine::new(Config::default(), G, 0);
+    let mut e = eng_sd();
     e.on_top(Top::Double, 0);
     assert_eq!(e.mode(), "zoom");
     let mut all = frame(&mut e, &[(EV_KEY, BTN_TOOL_RUBBER, 1), (EV_ABS, ABS_X, 4000), (EV_ABS, ABS_Y, 4000)], 0);
@@ -314,7 +338,7 @@ fn eraser_drag_zooms_on_both_axes_and_never_erases() {
 
 #[test]
 fn outside_zoom_mode_the_eraser_erases() {
-    let mut e = Engine::new(Config::default(), G, 0);
+    let mut e = eng_sd();
     frame(&mut e, &[(EV_KEY, BTN_TOOL_RUBBER, 1), (EV_ABS, ABS_X, 100), (EV_ABS, ABS_Y, 100)], 0);
     let down = frame(&mut e, &[(EV_KEY, BTN_TOUCH, 1)], 3200);
     assert!(stylus_keys(&down).contains(&(BTN_TOUCH, 1)));
@@ -343,4 +367,65 @@ fn pressure_curve_stretches_the_usable_range_to_the_full_range() {
         .collect();
     assert_eq!(seen, vec![mid]);
     assert_eq!(e.pen().pressure, mid);
+}
+
+// ---- Nav: one full mode switch (Joe 2026-12-14: "think about how photoshop does this")
+
+fn nav() -> Engine {
+    let mut e = Engine::new(Config::default(), G, 0);
+    e.on_top(Top::Double, 0);
+    assert_eq!(e.mode(), "nav");
+    e
+}
+
+#[test]
+fn nav_tip_drag_pans_and_the_desktop_never_sees_the_contact() {
+    let mut e = nav();
+    hover(&mut e, 4000, 4000);
+    let mut all = frame(&mut e, &[(EV_KEY, BTN_TOUCH, 1), (EV_ABS, ABS_PRESSURE, 900)], 10);
+    let mv = frame(&mut e, &[(EV_ABS, ABS_Y, 4000 + (20.0 * G.y_units_per_mm) as i32)], 30);
+    let (v, _, ctrl) = wheel_sum(&mv);
+    assert!(!ctrl && v > 560 && v <= 600, "20 mm down = 5 detents, content follows the pen; got {v}");
+    all.extend(mv);
+    all.extend(frame(&mut e, &[(EV_KEY, BTN_TOUCH, 0), (EV_ABS, ABS_PRESSURE, 0)], 50));
+    assert!(stylus_keys(&all).iter().all(|(c, _)| *c != BTN_TOUCH), "no click, no ink");
+}
+
+#[test]
+fn nav_never_clicks_tap_side_tap_and_hover_side_click_are_all_swallowed() {
+    let mut e = nav();
+    hover(&mut e, 100, 100);
+    let mut all = frame(&mut e, &[(EV_KEY, BTN_TOUCH, 1)], 10);
+    all.extend(frame(&mut e, &[(EV_KEY, BTN_TOUCH, 0)], 60)); // plain tap
+    all.extend(frame(&mut e, &[(EV_KEY, BTN_STYLUS, 1)], 200));
+    all.extend(frame(&mut e, &[(EV_KEY, BTN_STYLUS, 0)], 300)); // hover side click
+    all.extend(frame(&mut e, &[(EV_KEY, BTN_STYLUS, 1)], 500));
+    all.extend(frame(&mut e, &[(EV_KEY, BTN_TOUCH, 1)], 550));
+    all.extend(frame(&mut e, &[(EV_KEY, BTN_TOUCH, 0)], 600)); // side + tap
+    all.extend(frame(&mut e, &[(EV_KEY, BTN_STYLUS, 0)], 650));
+    all.extend(e.tick(2000));
+    assert!(stylus_keys(&all).iter().all(|(c, _)| *c != BTN_TOUCH && *c != BTN_STYLUS), "got {:?}", stylus_keys(&all));
+    assert_eq!(wheel_sum(&all), (0, 0, false));
+}
+
+#[test]
+fn nav_side_swipe_zooms_and_top_double_or_hold_returns_to_click_with_instant_right_click() {
+    let mut e = nav();
+    hover(&mut e, 4000, 4000);
+    frame(&mut e, &[(EV_KEY, BTN_STYLUS, 1)], 10);
+    frame(&mut e, &[(EV_KEY, BTN_TOUCH, 1)], 20);
+    let up = frame(&mut e, &[(EV_ABS, ABS_Y, 4000 - (16.0 * G.y_units_per_mm) as i32)], 40);
+    let (v, _, ctrl) = wheel_sum(&up);
+    assert!(ctrl && v > 200, "side + swipe up zooms in, got {v}");
+    frame(&mut e, &[(EV_KEY, BTN_TOUCH, 0)], 60);
+    frame(&mut e, &[(EV_KEY, BTN_STYLUS, 0)], 70);
+    e.on_top(Top::Hold, 100);
+    assert_eq!(e.mode(), "click");
+    // Click mode: no side double-click is bound, so a hover side click is delivered at once, not 0.4 s late.
+    let down = frame(&mut e, &[(EV_KEY, BTN_STYLUS, 1)], 200);
+    assert_eq!(stylus_keys(&down), vec![(BTN_STYLUS, 1)]);
+    assert!(!e.wants_fast_tick());
+    e.on_top(Top::Double, 300);
+    e.on_top(Top::Double, 400);
+    assert_eq!(e.mode(), "click");
 }

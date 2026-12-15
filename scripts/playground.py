@@ -32,12 +32,12 @@ CHECKS = [
     ("light", "Draw a light line"),
     ("hard", "Draw a line pressing hard"),
     ("erase", "Flip the pen and erase a line"),
-    ("side_tap", "Hold the side button and tap (right click)"),
-    ("side_double", "Hovering, double-click the side button: Scroll mode"),
-    ("scroll", "In Scroll mode, hold side and drag: the canvas follows"),
-    ("top_double", "Double-click the top button: Zoom mode"),
-    ("zoom", "In Zoom: hold side and drag, or drag the eraser"),
-    ("top_hold", "Hold the top button: back to Click"),
+    ("side_tap", "Hold the side button and tap: right click"),
+    ("top_double", "Double-click the top button: Nav mode"),
+    ("pan", "In Nav, drag the tip: the canvas follows, no ink"),
+    ("zoom", "In Nav, hold side and swipe up, then down: zoom"),
+    ("eraser_zoom", "In Nav, drag the eraser end: zoom too"),
+    ("top_back", "Double-click or hold the top button: back to Click"),
 ]
 
 LOG_DIR = os.path.expanduser("~/.local/state/facet")
@@ -143,17 +143,17 @@ def draw_canvas(_area, cr, w, h):
     cr.restore()
     if not S.strokes and not S.cur:
         text(cr, "Draw here", w / 2, h / 2 - 34, 54, TEXT, bold=True, alpha=0.9, align="center")
-        text(cr, "Double-click the side button (pen hovering) to switch Click and Scroll.", w / 2, h / 2 + 22, 27, TEXT2, align="center")
-        text(cr, "Top double-click is Zoom: hold side and drag, or drag the eraser end.", w / 2, h / 2 + 62, 27, TEXT2, align="center")
+        text(cr, "Double-click the top button for Nav: the tip pans and nothing clicks.", w / 2, h / 2 + 22, 27, TEXT2, align="center")
+        text(cr, "In Nav, hold side and swipe up or down to zoom. Double-click again to come back.", w / 2, h / 2 + 62, 27, TEXT2, align="center")
     # mode + zoom readout
     mode = S.live.get("mode", "")
-    zoommode = mode in ("zoom", "scroll")
+    zoommode = mode == "nav"
     label = f"{mode.upper() or 'PEN SERVICE OFF'}   {round(z * 100)}%"
     cr.select_font_face("Cantarell", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
     cr.set_font_size(24)
     tw = cr.text_extents(label).width
     rrect(cr, 24, h - 72, tw + 44, 48, 24)
-    cr.set_source_rgba(*rgb(AMBER if mode == 'zoom' else ACCENT if mode == 'scroll' else GREEN if mode == 'draw' else ELEV, 0.95))
+    cr.set_source_rgba(*rgb(ACCENT if mode == 'nav' else ELEV, 0.95))
     cr.fill()
     text(cr, label, 46, h - 39, 24, CANVAS if zoommode else TEXT, bold=True)
 
@@ -311,18 +311,17 @@ def on_live(msg):
     if any(msg.get(k) != prev.get(k) for k in ("in_range", "touching", "eraser", "side", "mode", "top_seq", "top_connected")):
         log("live", **{k: msg.get(k) for k in ("in_range", "touching", "eraser", "side", "mode", "last_top", "top_seq", "top_connected", "pressure", "x", "y")}, src_t_ms=msg.get("t_ms"))
     if msg.get("mode") != prev.get("mode"):
-        if msg.get("mode") == "scroll":
-            tick("side_double")
+        if msg.get("mode") == "nav":
+            tick("top_double")
+        elif prev.get("mode") == "nav":
+            tick("top_back")
 
     if msg["in_range"]:
         tick("hover")
     if msg["top_seq"] != prev.get("top_seq", 0) and msg.get("last_top"):
         g = msg["last_top"]
         S.top_pulse = (time.time(), {"top_single": "click", "top_double": "double-click", "top_hold": "hold"}.get(g, g))
-        if g == "top_double" and msg["mode"] == "zoom":
-            tick("top_double")
-        elif g == "top_hold" and prev.get("mode") == "zoom" and msg["mode"] != "zoom":
-            tick("top_hold")
+        pass
     both, was = msg["side"] and msg["touching"], prev.get("side") and prev.get("touching")
     if both and not was:
         S.side_touch = (time.time(), S.scrolls)
@@ -466,13 +465,13 @@ def build(app):
             S.off[0] = px - (px - S.off[0]) * f
             S.off[1] = py - (py - S.off[1]) * f
             S.zoom = nz
-            if S.live.get("mode") == "zoom":
-                tick("zoom")
+            if S.live.get("mode") == "nav" and S.live.get("touching"):
+                tick("eraser_zoom" if S.live.get("eraser") else "zoom")
         else:
             S.off[0] -= dx * PX_PER_DETENT
             S.off[1] -= dy * PX_PER_DETENT
-            if S.live.get("side") and S.live.get("mode") == "scroll":
-                tick("scroll")
+            if S.live.get("mode") == "nav" and S.live.get("touching") and not S.live.get("side"):
+                tick("pan")
         S.canvas.queue_draw()
         return True
 
@@ -488,9 +487,9 @@ def build(app):
 def selftest(out):
     cw, ch = 1656, 1400
     S.service = True
-    S.live.update(in_range=True, touching=True, side=True, pressure=0.62, mode="scroll", last_top="top_double", top_seq=3)
+    S.live.update(in_range=True, touching=True, side=True, pressure=0.62, mode="nav", last_top="top_double", top_seq=3, top_connected=True)
     S.top_pulse = (time.time() - 0.3, "double-click")
-    S.done.update({"hover", "light", "hard", "scroll"})
+    S.done.update({"hover", "light", "hard", "pan"})
     S.off[:] = [220.0, 140.0]
     S.zoom = 1.4
     S.strokes.append({"pts": [(60 + i * 6, 240 + 90 * math.sin(i / 9), 0.1 + 0.8 * abs(math.sin(i / 30))) for i in range(150)], "maxp": 0.9})
