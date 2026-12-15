@@ -1,6 +1,6 @@
 # The pen, as it works today
 
-The Surface Pen on joe-surface, as mapped by `facetd`. Last changed 2026-12-14. The mapping lives in
+The Surface Pen on a Surface Laptop 1, as mapped by `facetd`. Last changed 2026-12-14. The mapping lives in
 `~/.config/facet/facet.toml` (the built-in default is `DEFAULT_TOML` in `crates/facet-core/src/config.rs`);
 the service reloads it about a second after a save.
 

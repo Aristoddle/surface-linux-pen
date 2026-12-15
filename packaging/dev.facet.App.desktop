@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Facet
+Comment=Surface Pen settings: modes, button bindings, pressure and the gesture trainer
+Exec=@BINDIR@/facet
+Icon=input-tablet
+Categories=Settings;HardwareSettings;
+StartupWMClass=dev.facet.App

@@ -13,14 +13,36 @@ pen/eraser flicker.
 |---|---|
 | `crates/facet-core` | the pen pipeline as a pure function (frames in, actions out), the config and feed contracts, and their tests |
 | `crates/facetd` | the root service: grabs the stylus, re-emits it through uinput clones, publishes status and a live feed |
-| `crates/facet-app` | the settings app (egui); in review as PRs |
+| `crates/facet-app` | the settings app (egui): pen page with button bindings, modes, tuning, gesture trainer |
 | `gym/` | Facet Gym: a test window with a self-ticking checklist and a two-sided event log, plus hardware checks |
-| `scripts/facet-session.py` | the user-session agent that opens the pen panel on a gesture |
+| `scripts/facet-session.py` | the user-session agent: opens the settings app or runs your command on a pen gesture |
 | `packaging/` | systemd units, polkit rule, libwacom entry, desktop entry |
 
+## Install
+
+From a release archive (compiled for x86-64 Linux, glibc 2.44 or newer):
+
 ```bash
-cargo test -p facet-core                 # the gesture logic
-cargo build --release -p facetd          # the service
+tar xf facet-*-x86_64-linux.tar.gz && cd facet-*-x86_64-linux
+sudo ./install.sh
+sudo systemctl enable --now facetd@$USER
+systemctl --user enable --now facet-session
+facet
+```
+
+From source (current stable Rust; the Gym needs Python 3 with GTK 4):
+
+```bash
+cargo build --release --locked
+sudo ./install.sh
+```
+
+`sudo ./install.sh --uninstall` removes it and keeps your settings. `scripts/package.sh` builds the release archive.
+
+## Develop
+
+```bash
+cargo test --workspace                   # the gesture logic and the app
 python3 -I gym/gym.py --selftest out.png # the gym, headless
 ```
 

@@ -6,8 +6,7 @@ After=systemd-udevd.service
 
 [Service]
 Type=simple
-Environment=FACET_CONFIG=/home/%i/.config/facet/facet.toml
-ExecStart=/usr/local/bin/facetd
+ExecStart=@BINDIR@/facetd --user %i
 Restart=on-failure
 RestartSec=2
 # /run/facet/status.json is world-readable (mode and health). /run/facet/live.sock is handed to the owner of the

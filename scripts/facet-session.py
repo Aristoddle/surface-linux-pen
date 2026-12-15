@@ -6,13 +6,30 @@ facetd is a sandboxed root service: it turns pen input into pen output and repor
 ~/.config/facet/facet.toml, facetd puts the request on the feed (session_seq / session_open / session_run) and
 this agent carries it out with your privileges.
 
-Run by the user unit packaging/facet-session.service. Read-only on the socket; safe to restart any time."""
+Installed as `facet-session` and run by the user unit facet-session.service. Read-only on the socket; safe to restart any time."""
 import json, os, shlex, socket, subprocess, sys, time
 
 SOCK = "/run/facet/live.sock"
 HERE = os.path.dirname(os.path.abspath(__file__))
-# What each `open = "..."` name starts. "panel" is the Gym until the Facet app's pen page is merged.
-OPENERS = {"panel": ["/usr/bin/python3", "-I", os.path.join(os.path.dirname(HERE), "gym", "gym.py")]}
+
+
+def _sibling(name, dev):
+    """An installed program next to this one, else the copy in a source checkout, else None."""
+    for path in (os.path.join(HERE, name), os.path.join(os.path.dirname(HERE), *dev)):
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def openers():
+    """What each `open = "..."` name starts: "panel" is the settings app (the Gym when it is not built), "gym" the Gym."""
+    gym = _sibling("facet-gym", ("gym", "gym.py"))
+    app = _sibling("facet", ("target", "release", "facet"))
+    gym = ["/usr/bin/python3", "-I", gym] if gym else None
+    return {k: v for k, v in {"panel": [app] if app else gym, "gym": gym}.items() if v}
+
+
+OPENERS = openers()
 
 
 def start(argv):

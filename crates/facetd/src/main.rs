@@ -292,6 +292,16 @@ struct Args {
     observe: bool,
 }
 
+/// NAME's home directory from /etc/passwd; `/home/NAME` when the account is not listed there.
+fn home_of(user: &str) -> PathBuf {
+    std::fs::read_to_string("/etc/passwd")
+        .ok()
+        .and_then(|p| {
+            p.lines().map(|l| l.split(':').collect::<Vec<_>>()).find(|f| f.len() > 5 && f[0] == user).map(|f| PathBuf::from(f[5]))
+        })
+        .unwrap_or_else(|| PathBuf::from("/home").join(user))
+}
+
 fn args() -> Args {
     let mut a = Args {
         config: std::env::var_os("FACET_CONFIG").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("facet.toml")),
@@ -304,6 +314,10 @@ fn args() -> Args {
     while let Some(x) = it.next() {
         match x.as_str() {
             "--config" => a.config = it.next().map(PathBuf::from).expect("--config PATH"),
+            "--user" => {
+                let user = it.next().expect("--user NAME");
+                a.config = home_of(&user).join(".config/facet/facet.toml");
+            }
             "--status-dir" => a.status_dir = it.next().map(PathBuf::from).expect("--status-dir DIR"),
             "--observe" => a.observe = true,
             "--print-default-config" => {
@@ -312,7 +326,8 @@ fn args() -> Args {
             }
             "-h" | "--help" => {
                 println!(
-                    "facetd [--config PATH] [--status-dir DIR] [--observe] [--print-default-config]\n\
+                    "facetd [--user NAME | --config PATH] [--status-dir DIR] [--observe] [--print-default-config]\n\
+                     --user: use NAME's ~/.config/facet/facet.toml (what facetd@NAME.service passes).\n\
                      --observe: read the pen and log what facetd would do; no grab, no virtual devices.\n\
                      Env: FACET_CONFIG, RUNTIME_DIRECTORY. Stop the service to get the plain pen back."
                 );
