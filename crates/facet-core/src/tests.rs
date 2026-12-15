@@ -79,8 +79,8 @@ fn default_config_is_joes_mapping() {
     let c = Config::default();
     assert_eq!(c.default_mode, "click");
     assert_eq!(c.modes["click"].side_drag, DragAction::Passthrough);
-    assert_eq!(c.modes["click"].side_double, None);
-    assert_eq!(c.modes["click"].top_double, Some(Trigger { goto: Some("nav".into()) }));
+    assert_eq!(c.modes["click"].side_double, Some(Trigger { goto: Some("nav".into()), open: None }));
+    assert_eq!(c.modes["click"].top_double, Some(Trigger { goto: None, open: Some("panel".into()) }));
     assert_eq!(c.modes["nav"].tip_drag, DragAction::Scroll);
     assert_eq!(c.modes["nav"].side_drag, DragAction::Zoom);
     assert_eq!(c.modes["nav"].eraser_drag, DragAction::Zoom);
@@ -91,7 +91,7 @@ fn default_config_is_joes_mapping() {
 
 #[test]
 fn config_rejects_unknown_goto_and_unknown_keys() {
-    let bad = DEFAULT_TOML.replace("top_double = { goto = \"nav\" }", "top_double = { goto = \"nva\" }");
+    let bad = DEFAULT_TOML.replace("side_double = { goto = \"nav\" }", "side_double = { goto = \"nva\" }");
     assert!(matches!(Config::parse(&bad), Err(ConfigError::UnknownGoto { .. })));
     let typo = DEFAULT_TOML.replace("side_drag = \"zoom\"", "side_drga = \"zoom\"");
     assert_ne!(typo, DEFAULT_TOML);
@@ -371,10 +371,14 @@ fn pressure_curve_stretches_the_usable_range_to_the_full_range() {
 
 // ---- Nav: one full mode switch (Joe 2026-12-14: "think about how photoshop does this")
 
+
 fn nav() -> Engine {
     let mut e = Engine::new(Config::default(), G, 0);
-    e.on_top(Top::Double, 0);
+    hover(&mut e, 100, 100);
+    let mut out = side_click(&mut e, 10);
+    out.extend(side_click(&mut e, 260));
     assert_eq!(e.mode(), "nav");
+    assert!(stylus_keys(&out).iter().all(|(c, _)| *c != BTN_STYLUS), "entering Nav clicks nothing");
     e
 }
 
@@ -411,23 +415,63 @@ fn nav_never_clicks_tap_side_tap_and_hover_side_click_are_all_swallowed() {
 }
 
 #[test]
-fn nav_side_swipe_zooms_and_top_double_or_hold_returns_to_click_with_instant_right_click() {
+fn nav_side_swipe_zooms_and_side_double_or_top_hold_returns_to_click() {
     let mut e = nav();
     hover(&mut e, 4000, 4000);
-    frame(&mut e, &[(EV_KEY, BTN_STYLUS, 1)], 10);
-    frame(&mut e, &[(EV_KEY, BTN_TOUCH, 1)], 20);
-    let up = frame(&mut e, &[(EV_ABS, ABS_Y, 4000 - (16.0 * G.y_units_per_mm) as i32)], 40);
+    frame(&mut e, &[(EV_KEY, BTN_STYLUS, 1)], 1010);
+    frame(&mut e, &[(EV_KEY, BTN_TOUCH, 1)], 1020);
+    let up = frame(&mut e, &[(EV_ABS, ABS_Y, 4000 - (16.0 * G.y_units_per_mm) as i32)], 1040);
     let (v, _, ctrl) = wheel_sum(&up);
     assert!(ctrl && v > 200, "side + swipe up zooms in, got {v}");
-    frame(&mut e, &[(EV_KEY, BTN_TOUCH, 0)], 60);
-    frame(&mut e, &[(EV_KEY, BTN_STYLUS, 0)], 70);
-    e.on_top(Top::Hold, 100);
+    frame(&mut e, &[(EV_KEY, BTN_TOUCH, 0)], 1060);
+    frame(&mut e, &[(EV_KEY, BTN_STYLUS, 0)], 1070);
+    let mut out = side_click(&mut e, 3000);
+    out.extend(side_click(&mut e, 3250));
+    assert_eq!(e.mode(), "click", "no pen flip needed to get back");
+    assert!(stylus_keys(&out).iter().all(|(c, _)| *c != BTN_STYLUS));
+    side_click(&mut e, 5000);
+    side_click(&mut e, 5250);
+    assert_eq!(e.mode(), "nav");
+    e.on_top(Top::Hold, 6000);
+    assert_eq!(e.mode(), "click", "top hold is the escape from anywhere");
+    assert!(e.on_top(Top::Double, 7000).is_empty(), "top double opens the panel: a session matter, not a mode change");
     assert_eq!(e.mode(), "click");
-    // Click mode: no side double-click is bound, so a hover side click is delivered at once, not 0.4 s late.
-    let down = frame(&mut e, &[(EV_KEY, BTN_STYLUS, 1)], 200);
-    assert_eq!(stylus_keys(&down), vec![(BTN_STYLUS, 1)]);
-    assert!(!e.wants_fast_tick());
-    e.on_top(Top::Double, 300);
-    e.on_top(Top::Double, 400);
-    assert_eq!(e.mode(), "click");
+}
+
+#[test]
+fn nav_pressing_side_mid_drag_turns_the_pan_into_a_zoom_and_back() {
+    let mut e = nav();
+    hover(&mut e, 4000, 4000);
+    frame(&mut e, &[(EV_KEY, BTN_TOUCH, 1)], 1010);
+    let step = (8.0 * G.y_units_per_mm) as i32;
+    let pan = frame(&mut e, &[(EV_ABS, ABS_Y, 4000 + step)], 1020);
+    let (v, _, ctrl) = wheel_sum(&pan);
+    assert!(!ctrl && v > 0, "starts as a pan");
+    frame(&mut e, &[(EV_KEY, BTN_STYLUS, 1)], 1030);
+    let zoom = frame(&mut e, &[(EV_ABS, ABS_Y, 4000)], 1040);
+    let (v, _, ctrl) = wheel_sum(&zoom);
+    assert!(ctrl && v > 100, "side pressed mid-drag: swiping up now zooms in, got {v} ctrl={ctrl}");
+    frame(&mut e, &[(EV_KEY, BTN_STYLUS, 0)], 1050);
+    let pan2 = frame(&mut e, &[(EV_ABS, ABS_Y, 4000 + step)], 1060);
+    let (v, _, ctrl) = wheel_sum(&pan2);
+    assert!(!ctrl && v > 0, "side released: a pan again");
+    let lift = frame(&mut e, &[(EV_KEY, BTN_TOUCH, 0)], 1070);
+    assert!(lift.contains(&Out::DragEnd));
+    let mut all = pan;
+    all.extend(zoom);
+    all.extend(pan2);
+    all.extend(lift);
+    all.extend(e.tick(3000));
+    assert!(stylus_keys(&all).iter().all(|(c, _)| *c != BTN_TOUCH && *c != BTN_STYLUS), "still nothing clicked");
+}
+
+#[test]
+fn click_mode_single_hover_side_click_is_a_right_click_after_the_double_click_window() {
+    let mut e = Engine::new(Config::default(), G, 0);
+    hover(&mut e, 100, 100);
+    assert!(stylus_keys(&side_click(&mut e, 1000)).is_empty());
+    assert_eq!(stylus_keys(&e.tick(1520)), vec![(BTN_STYLUS, 1), (BTN_STYLUS, 0)]);
+    // side + touching the screen is never delayed
+    frame(&mut e, &[(EV_KEY, BTN_STYLUS, 1)], 3000);
+    assert_eq!(stylus_keys(&frame(&mut e, &[(EV_KEY, BTN_TOUCH, 1)], 3100)), vec![(BTN_STYLUS, 1), (BTN_TOUCH, 1)]);
 }

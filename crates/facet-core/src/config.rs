@@ -32,6 +32,10 @@ pub struct Trigger {
     /// Switch to this mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goto: Option<String>,
+    /// Ask the desktop session to open something ("panel" = the pen panel). facetd only reports the gesture on
+    /// the live feed; `facet-session`, running as the user, reads this and does the opening.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -171,7 +175,7 @@ impl Config {
                 ("top_double", &m.top_double),
                 ("top_hold", &m.top_hold),
             ] {
-                if let Some(Trigger { goto: Some(target) }) = t {
+                if let Some(Trigger { goto: Some(target), .. }) = t {
                     if !self.modes.contains_key(target) {
                         return Err(ConfigError::UnknownGoto { mode: name.clone(), gesture, target: target.clone() });
                     }
@@ -201,7 +205,7 @@ impl Config {
 
 impl Default for Config {
     /// Joe's mapping (2026-12-14): Click, and one Nav mode (tip pans, side + swipe zooms) toggled by double-clicking
-    /// the top button. A full mode switch: Nav never clicks.
+    /// the side button. A full mode switch: Nav never clicks. Top double-click opens the pen panel.
     fn default() -> Self {
         Config::parse(DEFAULT_TOML).expect("built-in default config is valid")
     }
@@ -220,18 +224,20 @@ pressure_floor = 0.16              # lightest contact this pen reports (fraction
 pressure_ceiling = 0.80            # a firm press -> full pressure
 pressure_gamma = 1.0               # <1 softer tip, >1 firmer
 
-# Two modes, switched by double-clicking the top (eraser) button. Top hold always returns to Click.
-# Unbound and free: top_single, side_double.
+# Two modes. Double-click the SIDE button (pen hovering) to switch; no pen flip needed.
+# Top (eraser) button: double-click opens the pen panel, hold always returns to Click. top_single is free.
 
 [modes.click]
 label = "Click"
-side_drag = "passthrough"          # side button = right click under the pen, instantly
-top_double = { goto = "nav" }
+side_drag = "passthrough"          # side button = right click under the pen
+side_double = { goto = "nav" }
+top_double = { open = "panel" }
 
 [modes.nav]
 label = "Nav"
 tip_drag = "scroll"                # the tip pans the page and never clicks
-side_drag = "zoom"                 # hold side: swipe up = zoom in, down = zoom out
+side_drag = "zoom"                 # hold side: swipe up = zoom in, down = zoom out (press it mid-drag too)
 eraser_drag = "zoom"               # the eraser end zooms too: up/right = in, down/left = out
-top_double = { goto = "click" }
+side_double = { goto = "click" }
+top_double = { open = "panel" }
 "#;

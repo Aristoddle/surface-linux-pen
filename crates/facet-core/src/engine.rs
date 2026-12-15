@@ -272,7 +272,7 @@ impl Engine {
             Top::Hold => &m.top_hold,
         };
         match t.clone() {
-            Some(Trigger { goto: Some(to) }) => self.switch(to, g.name()),
+            Some(Trigger { goto: Some(to), .. }) => self.switch(to, g.name()),
             _ => vec![],
         }
     }
@@ -286,7 +286,8 @@ impl Engine {
         if let Some(t1) = self.pending_click {
             if now_ms.saturating_sub(t1) > SIDE_DOUBLE_GAP_MS {
                 self.pending_click = None;
-                if self.tool.is_some() {
+                let full = self.cfg.mode(&self.mode).tip_drag != DragAction::Passthrough;
+                if self.tool.is_some() && !full {
                     out.extend(click());
                 }
             }
@@ -409,11 +410,23 @@ impl Engine {
         let mode = self.cfg.mode(&self.mode);
         let action = mode.side_drag;
         let full_switch = mode.tip_drag != DragAction::Passthrough;
+        let tip_action = mode.tip_drag;
         let hold_side = (action != DragAction::Passthrough || mode.side_double.is_some() || full_switch) && !rubber;
 
         // 1. Ongoing drag: swallow everything until the tip lifts.
         if let Some(mut d) = self.drag.take() {
             if self.pen.touch {
+                // Hand-tool mode: the side button is a live modifier. Press it mid-drag and the pan becomes a
+                // zoom; release it and it is a pan again (Joe 2026-12-14).
+                if full_switch && !d.eraser {
+                    let want = if self.pen.side { action } else { tip_action };
+                    if want != DragAction::Passthrough && want != d.action {
+                        d.action = want;
+                        d.last = (self.pen.x, self.pen.y);
+                        d.rem_v = 0.0;
+                        d.rem_h = 0.0;
+                    }
+                }
                 out.extend(self.drag_motion(&mut d));
                 if d.active {
                     self.side = Side::Consumed;
@@ -443,7 +456,7 @@ impl Engine {
 
         // 2. Contact begins.
         if touch_began {
-            if self.pending_click.take().is_some() {
+            if self.pending_click.take().is_some() && !full_switch {
                 out.extend(click()); // an earlier lone click is owed before this contact
             }
             let eraser_action = mode.eraser_drag;
@@ -535,24 +548,24 @@ impl Engine {
     /// The side button was released in hover without ever touching: a click, or half of a double-click.
     fn hover_release(&mut self, now: u64) -> Vec<Out> {
         let bound = self.cfg.mode(&self.mode).side_double.clone();
-        if bound.is_none() && self.cfg.mode(&self.mode).tip_drag != DragAction::Passthrough {
-            return vec![]; // full-switch mode: the pen never clicks
-        }
+        // Full-switch mode: the pen never clicks. Its side clicks only count toward a double-click.
+        let full = self.cfg.mode(&self.mode).tip_drag != DragAction::Passthrough;
+        let one = |on: bool| if on { click() } else { vec![] };
         let quick = now.saturating_sub(self.side_press_ms) <= SIDE_CLICK_MAX_MS;
         if !quick || bound.is_none() {
-            let mut out = if self.pending_click.take().is_some() { click() } else { vec![] };
-            out.extend(click());
+            let mut out = one(self.pending_click.take().is_some() && !full);
+            out.extend(one(!full));
             return out;
         }
         if let Some(t1) = self.pending_click.take() {
             if self.side_press_ms.saturating_sub(t1) <= SIDE_DOUBLE_GAP_MS {
                 return match bound {
-                    Some(Trigger { goto: Some(to) }) => self.switch(to, "side_double"),
+                    Some(Trigger { goto: Some(to), .. }) => self.switch(to, "side_double"),
                     _ => vec![],
                 };
             }
             self.pending_click = Some(now);
-            return click(); // the earlier click stood alone
+            return one(!full); // the earlier click stood alone
         }
         self.pending_click = Some(now);
         vec![]

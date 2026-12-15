@@ -33,11 +33,12 @@ CHECKS = [
     ("hard", "Draw a line pressing hard"),
     ("erase", "Flip the pen and erase a line"),
     ("side_tap", "Hold the side button and tap: right click"),
-    ("top_double", "Double-click the top button: Nav mode"),
+    ("to_nav", "Hovering, double-click the side button: Nav"),
     ("pan", "In Nav, drag the tip: the canvas follows, no ink"),
     ("zoom", "In Nav, hold side and swipe up, then down: zoom"),
+    ("mid", "In Nav, start a pan, then press side mid-drag"),
     ("eraser_zoom", "In Nav, drag the eraser end: zoom too"),
-    ("top_back", "Double-click or hold the top button: back to Click"),
+    ("to_click", "Double-click side again: back to Click"),
 ]
 
 LOG_DIR = os.path.expanduser("~/.local/state/facet")
@@ -143,8 +144,8 @@ def draw_canvas(_area, cr, w, h):
     cr.restore()
     if not S.strokes and not S.cur:
         text(cr, "Draw here", w / 2, h / 2 - 34, 54, TEXT, bold=True, alpha=0.9, align="center")
-        text(cr, "Double-click the top button for Nav: the tip pans and nothing clicks.", w / 2, h / 2 + 22, 27, TEXT2, align="center")
-        text(cr, "In Nav, hold side and swipe up or down to zoom. Double-click again to come back.", w / 2, h / 2 + 62, 27, TEXT2, align="center")
+        text(cr, "Hovering, double-click the side button for Nav: the tip pans, nothing clicks.", w / 2, h / 2 + 22, 27, TEXT2, align="center")
+        text(cr, "In Nav, hold side and swipe to zoom. Double-click side again to come back.", w / 2, h / 2 + 62, 27, TEXT2, align="center")
     # mode + zoom readout
     mode = S.live.get("mode", "")
     zoommode = mode == "nav"
@@ -308,13 +309,15 @@ def stroke_end():
 def on_live(msg):
     prev = S.live
     S.live = msg
+    if not msg.get("touching"):
+        S.panned_this_contact = False
     if any(msg.get(k) != prev.get(k) for k in ("in_range", "touching", "eraser", "side", "mode", "top_seq", "top_connected")):
         log("live", **{k: msg.get(k) for k in ("in_range", "touching", "eraser", "side", "mode", "last_top", "top_seq", "top_connected", "pressure", "x", "y")}, src_t_ms=msg.get("t_ms"))
     if msg.get("mode") != prev.get("mode"):
         if msg.get("mode") == "nav":
-            tick("top_double")
+            tick("to_nav")
         elif prev.get("mode") == "nav":
-            tick("top_back")
+            tick("to_click")
 
     if msg["in_range"]:
         tick("hover")
@@ -467,11 +470,14 @@ def build(app):
             S.zoom = nz
             if S.live.get("mode") == "nav" and S.live.get("touching"):
                 tick("eraser_zoom" if S.live.get("eraser") else "zoom")
+                if getattr(S, "panned_this_contact", False) and not S.live.get("eraser"):
+                    tick("mid")
         else:
             S.off[0] -= dx * PX_PER_DETENT
             S.off[1] -= dy * PX_PER_DETENT
             if S.live.get("mode") == "nav" and S.live.get("touching") and not S.live.get("side"):
                 tick("pan")
+                S.panned_this_contact = True
         S.canvas.queue_draw()
         return True
 
