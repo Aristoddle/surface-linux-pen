@@ -221,10 +221,6 @@ impl Control {
         Some(c)
     }
 
-    pub fn unit(&self) -> &str {
-        &self.unit
-    }
-
     pub fn state(&self) -> State {
         if let Some(reason) = &self.unavailable {
             return State::Unavailable(reason.clone());
@@ -242,6 +238,14 @@ impl Control {
                 None => format!("systemd reports {} as failed. `journalctl -u {}` has the reason.", self.unit, self.unit),
             }),
             (None, Some(Active::Other(text))) => State::Unavailable(format!("{} answered: {text}", command_line(&is_active_args(&self.unit)))),
+        }
+    }
+
+    /// One line under the headline. A failure whose stderr is shown in full elsewhere is not repeated here.
+    pub fn detail(&self, service: &Service) -> String {
+        match (self.state(), &self.error) {
+            (State::Failed(_), Some(_)) => format!("systemd reports {} as failed.", self.unit),
+            (state, _) => detail(&state, service, &self.unit),
         }
     }
 
@@ -419,6 +423,7 @@ impl Handle {
     }
 
     /// True when requests go somewhere.
+    #[cfg(test)]
     pub fn is_live(&self) -> bool {
         self.tx.is_some()
     }
@@ -691,5 +696,9 @@ mod tests {
         assert!(detail(&State::Off, &Service::Missing, UNIT).contains("plain pen"));
         assert_eq!(detail(&State::Unavailable("why".into()), &healthy, UNIT), "why");
         assert_eq!(detail(&State::Failed("because".into()), &healthy, UNIT), "because");
+        // with stderr on show, the line under the headline does not repeat it
+        assert_eq!(Control::fake("failed: exit 1").unwrap().detail(&healthy), "systemd reports facetd@joe.service as failed.");
+        assert!(Control::fake("failed").unwrap().detail(&healthy).contains("journalctl"));
+        assert!(Control::fake("on").unwrap().detail(&healthy).contains("facetd 0.1.0"));
     }
 }

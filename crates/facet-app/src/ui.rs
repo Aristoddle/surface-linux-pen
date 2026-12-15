@@ -374,6 +374,10 @@ impl App {
                 }
             }
 
+            // The Pen page shows the devices next to the service switch and the last gesture on the picture.
+            if self.page == Page::Pen {
+                return;
+            }
             ui.columns(3, |cols| {
                 device_tile(&mut cols[0], "Stylus", status.as_ref().map(|s| &s.stylus), live, "Screen digitizer not found");
                 device_tile(&mut cols[1], "Top button", status.as_ref().map(|s| &s.top_button), live, "Pen asleep or out of range");
@@ -413,15 +417,20 @@ fn tile(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     });
 }
 
+/// (dot colour, state, detail) for one input device from the status file.
+fn device_state(dev: Option<&DeviceStatus>, absent_hint: &str) -> (Color32, &'static str, String) {
+    match dev {
+        None => (TEXT_2, "Unknown", "No status to read".to_string()),
+        Some(DeviceStatus { node: None, .. }) => (TEXT_2, "Not connected", absent_hint.to_string()),
+        Some(DeviceStatus { node: Some(n), grabbed: true }) => (FRESH, "Grabbed by Facet", n.clone()),
+        Some(DeviceStatus { node: Some(n), grabbed: false }) => (WARNING, "Present, not grabbed", n.clone()),
+    }
+}
+
 fn device_tile(ui: &mut egui::Ui, title: &str, dev: Option<&DeviceStatus>, live: bool, absent_hint: &str) {
     tile(ui, |ui| {
         ui.label(meta(if live || dev.is_none() { title.to_string() } else { format!("{title} (last known)") }));
-        let (color, state, detail) = match dev {
-            None => (TEXT_2, "Unknown", "No status to read".to_string()),
-            Some(DeviceStatus { node: None, .. }) => (TEXT_2, "Not connected", absent_hint.to_string()),
-            Some(DeviceStatus { node: Some(n), grabbed: true }) => (FRESH, "Grabbed by Facet", n.clone()),
-            Some(DeviceStatus { node: Some(n), grabbed: false }) => (WARNING, "Present, not grabbed", n.clone()),
-        };
+        let (color, state, detail) = device_state(dev, absent_hint);
         text_row(ui, |ui| {
             dot(ui, if live { color } else { TEXT_2 });
             ui.label(RichText::new(state).color(if live { TEXT } else { TEXT_2 }));

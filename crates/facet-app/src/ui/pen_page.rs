@@ -2,13 +2,14 @@
 //! Rendering only: states come from `control`, words and highlights from `pen`, edits go through `edit`.
 
 use super::*;
-use crate::control::{self, State, Verb};
+use crate::control::{State, Verb};
 use crate::pen::{self, Hotspot, PenView};
 use eframe::egui::{pos2, vec2, Align2, Pos2, Rect, Shape, StrokeKind};
 
 const SWITCH: egui::Vec2 = vec2(84.0, TARGET);
 const CALLOUT: egui::Vec2 = vec2(250.0, 62.0);
 const PICTURE_HEIGHT: f32 = 268.0;
+const PICTURE_MAX: f32 = 430.0;
 /// Pen body colours: matte greys from the Midnight Ink ramp, a step lighter than the cards so the pen reads.
 const BODY: Color32 = Color32::from_rgb(0x3A, 0x41, 0x54);
 const BODY_EDGE: Color32 = Color32::from_rgb(0x55, 0x5E, 0x75);
@@ -25,7 +26,10 @@ impl App {
     fn service_card(&mut self, ui: &mut egui::Ui) {
         let control = self.control.snapshot();
         let state = control.state();
-        let toggle = control.toggle_verb().filter(|_| self.control.is_live());
+        // A fixed (fake) state looks like the real thing; its requests go nowhere.
+        let toggle = control.toggle_verb();
+        let status = self.service.status().cloned();
+        let live = self.service.running();
         let mut ask: Option<Verb> = None;
         card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -35,7 +39,7 @@ impl App {
                 let (word_rect, _) = ui.allocate_exact_size(vec2(34.0, TARGET), Sense::hover());
                 ui.painter().text(word_rect.left_center(), Align2::LEFT_CENTER, state.switch_word(), FontId::proportional(SIZE_SECTION), if toggle.is_some() { TEXT } else { TEXT_2 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if button(ui, control.can_restart() && self.control.is_live(), "Restart").clicked() {
+                    if button(ui, control.can_restart(), "Restart").clicked() {
                         ask = Some(Verb::Restart);
                     }
                     ui.with_layout(Layout::top_down(Align::Min), |ui| {
@@ -43,17 +47,31 @@ impl App {
                         text_row(ui, |ui| {
                             dot(ui, state_color(&state));
                             ui.label(RichText::new(state.headline()).size(SIZE_SECTION).strong().color(TEXT));
+                            if self.fake_service {
+                                ui.label(meta("Fixed state from FACET_FAKE_SERVICE: nothing is asked of systemd and the switch does nothing."));
+                            }
                         });
-                        ui.label(meta(control::detail(&state, &self.service, control.unit())));
+                        ui.label(meta(control.detail(&self.service)));
                     });
                 });
             });
+            if let Some(st) = &status {
+                text_row(ui, |ui| {
+                    for (title, dev, hint) in [("Stylus", &st.stylus, "screen digitizer not found"), ("Top button", &st.top_button, "pen asleep or out of range")] {
+                        let (color, state, detail) = device_state(Some(dev), hint);
+                        dot(ui, if live { color } else { TEXT_2 });
+                        ui.label(RichText::new(format!("{title} \u{00B7} {state}")).color(if live { TEXT } else { TEXT_2 }));
+                        ui.label(meta(detail));
+                        ui.add_space(SP_LG);
+                    }
+                    if !live {
+                        ui.label(meta("(last known)"));
+                    }
+                });
+            }
             if let Some((verb, text)) = control.error() {
                 // systemctl's own words, unedited.
                 banner(ui, DANGER, &format!("systemctl {} did not work. The switch shows what systemd reports.", verb.word()), text, true);
-            }
-            if self.fake_service {
-                note(ui, "Fixed state from FACET_FAKE_SERVICE (development). Nothing is asked of systemd and the switch does nothing.");
             }
         });
         if let Some(verb) = ask {
@@ -64,14 +82,21 @@ impl App {
     fn picture_card(&mut self, ui: &mut egui::Ui, view: &PenView) {
         let default_label = self.model.display_label(&self.model.draft.default_mode);
         let mut tapped = None;
+        // What is left of the page below the service card.
+        let room = ui.available_height();
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 section(ui, "Your pen");
-                ui.label(meta(format!("What each part does in {default_label}, the default mode. Tap a part to see more or change it.")));
+                let live_note = if view.live.reports_anything() { "" } else { " Hover and pressure are not shown: the pen service does not report them yet." };
+                ui.label(meta(format!("What each part does in {default_label}, the default mode. Tap a part to see more or change it.{live_note}")));
             });
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), PICTURE_HEIGHT), Sense::hover());
+            // With no panel open the picture takes the room the panel would use.
+            let height = if self.hotspot.is_some() { PICTURE_HEIGHT } else { (room - 76.0).clamp(PICTURE_HEIGHT, PICTURE_MAX) };
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
             let geo = Geometry::new(rect);
             draw_pen(ui.painter(), &geo, view, self.hotspot);
+            // Labels are placed by hand inside the picture; a child keeps them from moving the card's cursor.
+            let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(rect));
             for h in Hotspot::ALL {
                 // The part itself is a target too (the tail is the top button; the eraser has its label).
                 if let Some(part) = geo.part(h) {
@@ -88,9 +113,6 @@ impl App {
                 if ui.put(geo.callout(h), label).clicked() {
                     tapped = Some(h);
                 }
-            }
-            if !view.live.reports_anything() {
-                note(ui, "Hover, pressure and held buttons are not shown: the pen service does not report them yet.");
             }
         });
         if let Some(h) = tapped {
@@ -110,7 +132,11 @@ impl App {
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 section(ui, h.title());
-                ui.label(meta(if h.configurable() { format!("in {default_label}, the default mode") } else { "the same in every mode".to_string() }));
+                ui.label(meta(match h {
+                    Hotspot::Tip | Hotspot::Eraser => "The same in every mode.".to_string(),
+                    Hotspot::Side => format!("In {default_label}, the default mode. A draft until you Save; other modes are under Advanced."),
+                    Hotspot::Top => format!("In {default_label}, the default mode. A gesture can switch modes; the pen reports it once, after you let go. A draft until you Save."),
+                }));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if button(ui, true, "Close").clicked() {
                         close = true;
@@ -127,16 +153,12 @@ impl App {
                     side_drag_editor(ui, mode);
                 }
                 Hotspot::Top => {
-                    note(ui, "Each gesture can switch to a mode. The pen reports a gesture once, after you let go.");
                     top_gesture_editor(ui, mode, &name, true, &default_label, &labels, Some(&lines));
                     text_row(ui, |ui| {
                         dot(ui, ACCENT);
                         ui.label(RichText::new(pen::safety_rule(&default_label)).size(SIZE_META).color(TEXT));
                     });
                 }
-            }
-            if h.configurable() {
-                note(ui, "Changes are a draft until you Save. Other modes are under Advanced.");
             }
         });
         if close {
@@ -190,7 +212,7 @@ impl Geometry {
     fn new(rect: Rect) -> Geometry {
         let len = (rect.width() * 0.66).clamp(420.0, 940.0);
         let cx = rect.center().x;
-        Geometry { rect, x0: cx - len / 2.0, x1: cx + len / 2.0, cy: rect.center().y, half: 24.0, cone: len * 0.09, cap: len * 0.075 }
+        Geometry { rect, x0: cx - len / 2.0, x1: cx + len / 2.0, cy: rect.center().y, half: 28.0 * (rect.height() / PICTURE_HEIGHT).clamp(1.0, 1.4), cone: len * 0.09, cap: len * 0.075 }
     }
 
     fn len(&self) -> f32 {
@@ -198,7 +220,7 @@ impl Geometry {
     }
 
     fn side_button(&self) -> Rect {
-        Rect::from_min_max(pos2(self.x0 + self.len() * 0.20, self.cy - 13.0), pos2(self.x0 + self.len() * 0.40, self.cy - 3.0))
+        Rect::from_min_max(pos2(self.x0 + self.len() * 0.20, self.cy - self.half * 0.54), pos2(self.x0 + self.len() * 0.40, self.cy - self.half * 0.10))
     }
 
     fn cap_rect(&self) -> Rect {
@@ -286,7 +308,7 @@ fn draw_pen(p: &egui::Painter, g: &Geometry, view: &PenView, selected: Option<Ho
 
     // From status.json: the mode the pen is in, written on the barrel, and the last top-button gesture by the tail.
     let quiet = if view.running { TEXT } else { TEXT_2 };
-    p.text(pos2(x0 + g.len() * 0.55, cy + 6.0), Align2::CENTER_CENTER, view.mode_line(), FontId::proportional(SIZE_BODY), quiet);
+    p.text(pos2(x0 + g.len() * 0.56, cy + 8.0), Align2::CENTER_CENTER, view.mode_line(), FontId::proportional(SIZE_BODY), quiet);
     if let Some(text) = view.last_top_line() {
         let a = g.anchor(Hotspot::Top);
         let at = pos2(a.x + 18.0, (g.callout(Hotspot::Top).bottom() + a.y) / 2.0);

@@ -29,7 +29,9 @@ Development switches (none are needed on the Surface):
 | `FACET_CONFIG` | config file to edit instead of `~/.config/facet/facet.toml` |
 | `FACET_NOW_MS` | freeze the clock used for the 15 s freshness check |
 | `FACET_SYSROOT` | read the System page from this directory instead of `/`; the page labels it as fixture data |
-| `FACET_PAGE` | page to open: `modes`, `tuning`, `system` |
+| `FACET_PAGE` | page to open: `pen` (default), `modes` or `tuning` (both under Advanced), `system` |
+| `FACET_HOTSPOT` | Pen page: open this part's panel at start: `tip`, `side`, `eraser`, `top` |
+| `FACET_FAKE_SERVICE` | show the service switch in a fixed state and run nothing: `on`, `off`, `starting`, `stopping`, `checking`, `failed[: stderr]`, `start-refused[: stderr]`, `unavailable[: reason]` |
 | `FACET_SELECT` | mode to select on the Modes page |
 | `FACET_SCALE` | UI scale; default 1.5 on Linux (the Surface panel runs at GNOME scale 1.0), 1.0 elsewhere |
 | `FACET_WINDOW` | window size in UI points, `WxH`; `1504x1003` is the Surface panel at scale 1.5 |
@@ -37,3 +39,7 @@ Development switches (none are needed on the Surface):
 | `FACET_SHOT_EDIT` | with `FACET_SHOT`: apply a sample tuning edit to the draft, to capture the unsaved state |
 | `FACET_SHOT_SAVE` | with `FACET_SHOT_EDIT`: also press Save, to exercise the write path end to end |
 | `FACET_SHOT` | write a PNG of the window to this path after a few frames, then quit (window opens without taking focus) |
+
+The service switch runs `systemctl` only on Linux, only outside `FACET_SHOT` runs and only without
+`FACET_FAKE_SERVICE` (`control::plan`). The tests use a fake command runner and never start a process.
+`screenshots/pen-page.sh` regenerates the `2x-` Pen page screenshots from `status.json` and `facet.toml` here.

@@ -36,11 +36,6 @@ impl Hotspot {
             _ => None,
         }
     }
-
-    /// Can the config change what this part does today?
-    pub fn configurable(self) -> bool {
-        matches!(self, Hotspot::Side | Hotspot::Top)
-    }
 }
 
 /// Live pen state, for the picture to render from.
@@ -207,8 +202,6 @@ mod tests {
         assert_eq!(Hotspot::ALL.map(Hotspot::title), ["Tip", "Side button", "Eraser end", "Top button"]);
         assert_eq!(["tip", "side", "eraser", "top"].map(|k| Hotspot::from_key(k).unwrap()), Hotspot::ALL);
         assert_eq!(Hotspot::from_key("clip"), None);
-        assert!(Hotspot::Side.configurable() && Hotspot::Top.configurable());
-        assert!(!Hotspot::Tip.configurable() && !Hotspot::Eraser.configurable());
     }
 
     #[test]
