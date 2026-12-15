@@ -102,6 +102,17 @@ impl App {
                 if matches!(state, State::Failed(_)) && button(ui, control.can_restart(), "Restart").clicked() {
                     ask = Some(Verb::Restart);
                 }
+                ui.add_space(SP_MD);
+                let boot_verb = control.boot_toggle_verb();
+                let mut at_boot = control.boot().unwrap_or(false);
+                let boot_hint = match control.boot() {
+                    Some(true) => "The pen service starts every time the computer starts. Changing this asks for an admin password.",
+                    Some(false) => "The pen service stays off after a restart until you switch it on. Changing this asks for an admin password.",
+                    None => "Not known yet whether the pen service starts at boot.",
+                };
+                if ui.add_enabled(boot_verb.is_some(), egui::Checkbox::new(&mut at_boot, "Start at boot")).on_hover_text(boot_hint).clicked() {
+                    ask = boot_verb;
+                }
             });
         });
         if let Some((verb, text)) = control.error() {

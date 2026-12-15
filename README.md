@@ -14,6 +14,8 @@ Without Facet the pen draws and right-clicks. Facet adds:
 - a pressure curve that stretches this pen's narrow range to the full range;
 - a fix for the pen/eraser flicker in hover.
 
+![The Facet settings app: the pen page, with each part's gestures](docs/img/pen-page.png)
+
 **How the pen behaves and why: [`docs/PEN.md`](docs/PEN.md).** How the pieces fit: [`DESIGN.md`](DESIGN.md).
 
 | Part | What it is |
@@ -29,59 +31,59 @@ Without Facet the pen draws and right-clicks. Facet adds:
 
 - A Surface with the linux-surface kernel and `iptsd` running (the plain pen must already work).
 - systemd, Python 3 (for `facet-session`), and Python 3 with GTK 4 / PyGObject for Facet Gym.
-- The release archive is built for x86-64 on glibc 2.44. On an older glibc, build from source.
+- The release is built for x86-64 on glibc 2.44. On an older glibc, build from source.
 
 ## Install
 
-From a release archive:
+One line. It downloads one program, `install_facet`, which carries all of Facet, installs it, and switches it on
+for you (it asks sudo for your password):
 
 ```bash
-tar xf facet-*-x86_64-linux.tar.gz && cd facet-*-x86_64-linux
-sudo ./install.sh
-mkdir -p ~/.config/facet                         # facetd hands its live feed to the owner of this directory
-sudo systemctl enable --now facetd@$USER         # the pen service
-systemctl --user enable --now facet-session      # lets pen buttons open the settings app and run commands
-facet                                            # the settings app
+curl -fLO https://github.com/Aristoddle/surface-linux-pen/releases/latest/download/install_facet && chmod +x install_facet && ./install_facet
 ```
+
+Then open the settings app with `facet`, or double-click the pen's top button. Each release lists the
+`install_facet.sha256` to check the download against; earlier versions stay on the
+[releases page](https://github.com/Aristoddle/surface-linux-pen/releases), so any version can be pinned.
+
+Running the same line again upgrades in place and restarts the service. `./install_facet --help` lists the options.
 
 From source (current stable Rust):
 
 ```bash
-cargo build --release --locked
-sudo ./install.sh
+cargo build --release --locked && ./target/release/install_facet
 ```
 
-then the same `mkdir` and `systemctl` lines. If only `facetd` was built, `install.sh` skips the settings app.
-
-`install.sh` puts the programs (`facetd`, `facet`, `facet-session`, `facet-gym`) in `/usr/local/bin`, the systemd
-units under `/usr/local/lib/systemd`, the desktop entries in `/usr/local/share/applications`, and the polkit rule
-and libwacom entries under `/etc`. `PREFIX`, `SYSCONFDIR` and `DESTDIR` change those locations; packagers can stage
-with `PREFIX=/usr DESTDIR=/tmp/pkg ./install.sh`. `scripts/package.sh` builds the release archive.
+`install_facet` puts the programs (`facetd`, `facet`, `facet-session`, `facet-gym`) in `/usr/local/bin`, the systemd
+units under `/usr/local/lib/systemd`, the desktop entries in `/usr/local/share/applications`, and the polkit rule and
+libwacom entries under `/etc` (`./install_facet --list` prints every path). `PREFIX`, `SYSCONFDIR` and `DESTDIR`
+change those locations; packagers can stage with `PREFIX=/usr DESTDIR=/tmp/pkg ./install_facet --no-enable`.
+`scripts/package.sh` builds the release program.
 
 Your settings live in `~/.config/facet/facet.toml`. Without that file the service uses its built-in default
-(`facetd --print-default-config` prints it).
+(`facetd --print-default-config` prints it); **Restore defaults** in the settings app goes back to it.
 
-## If the pen stops working
+## On, off, and at boot
 
-Stop the service. The kernel releases the pen and the plain pen comes straight back:
+The settings app's switch turns the pen service on and off, and **Start at boot** sets whether it comes back after a
+restart (that one asks for your password, because it changes system startup). From a terminal:
 
 ```bash
-sudo systemctl stop facetd@$USER        # or turn the service off in the settings app
+sudo systemctl stop facetd@$USER       # off now; the kernel releases the pen and the plain pen comes straight back
+sudo systemctl disable facetd@$USER    # do not start at boot
 ```
 
-Use `disable --now` instead of `stop` to keep it off after a reboot. If the plain pen does not work either, the
-problem is below Facet: check that `iptsd` is running. `journalctl -u facetd@$USER` shows what facetd saw.
+If the plain pen does not work either, the problem is below Facet: check that `iptsd` is running.
+`journalctl -u facetd@$USER` shows what facetd saw.
 
 ## Uninstall
 
 ```bash
-sudo systemctl disable --now facetd@$USER
-systemctl --user disable --now facet-session
-sudo ./install.sh --uninstall           # same PREFIX and SYSCONFDIR as the install
+./install_facet --uninstall
 ```
 
-This removes every file `install.sh` installed. Your settings in `~/.config/facet` are kept; delete that directory
-yourself if you want them gone.
+This switches Facet off and removes every file it installed. Your settings in `~/.config/facet` are kept; delete that
+directory yourself if you want them gone.
 
 ## Develop
 

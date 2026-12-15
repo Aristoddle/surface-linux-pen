@@ -307,6 +307,17 @@ impl EditModel {
         self.draft = self.saved.clone().unwrap_or_default();
     }
 
+    /// True when the draft differs from Facet's built-in settings (so "Restore defaults" would change it).
+    pub fn can_restore_defaults(&self) -> bool {
+        self.draft != Config::default()
+    }
+
+    /// Every setting back to Facet's built-in defaults: modes, bindings and tuning. The caller writes it.
+    /// "Undo changes" still goes back to the config the app started with.
+    pub fn restore_defaults(&mut self) {
+        self.draft = Config::default();
+    }
+
     /// True when the draft holds edits the file does not (so `revert` would drop them).
     pub fn can_revert(&self) -> bool {
         self.draft != self.saved.clone().unwrap_or_default()
@@ -554,6 +565,26 @@ mod tests {
         assert!(!fresh.can_revert(), "the draft already is the defaults");
         fresh.set_on_disk(Some(Config::default()));
         assert!(!fresh.is_dirty(), "after the save the draft matches the file");
+    }
+
+    #[test]
+    fn restore_defaults_resets_everything_and_undo_brings_the_start_back() {
+        let mut m = sample();
+        let (_, other) = names(&m);
+        m.draft.tuning.scroll_mm_per_detent = 6.0;
+        m.draft.modes.get_mut(&other).unwrap().tip_drag = DragAction::Zoom;
+        m.add_mode();
+        let edited = m.draft.clone();
+        m = EditModel::new(Some(edited.clone()));
+        assert!(m.can_restore_defaults());
+        m.restore_defaults();
+        assert_eq!(m.draft, Config::default());
+        assert!(!m.can_restore_defaults());
+        assert!(m.is_dirty(), "the file still holds the edited config until the app writes");
+        assert!(m.validation().is_ok());
+        assert!(m.can_undo());
+        m.undo();
+        assert_eq!(m.draft, edited, "Undo changes returns to the config the app started with");
     }
 
     #[test]

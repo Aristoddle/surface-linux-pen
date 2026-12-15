@@ -71,6 +71,8 @@ pub struct App {
     rename_buf: String,
     rename_err: Option<String>,
     confirm_delete: bool,
+    /// "Restore defaults" was pressed once; the second press (Restore / Keep) decides.
+    confirm_restore: bool,
     sys_source: Source,
     sys: SystemInfo,
     /// The Trainer page's session and clip. Made the first time the page is opened.
@@ -137,6 +139,7 @@ impl App {
             rename_buf: String::new(),
             rename_err: None,
             confirm_delete: false,
+            confirm_restore: false,
             sys_source: system::source(cfg!(target_os = "linux"), env("FACET_SYSROOT")),
             sys: SystemInfo::default(),
             trainer: None,
@@ -231,7 +234,18 @@ impl App {
     }
 
     /// Back to the config as it was when the app started, written at once.
+    fn restore_defaults(&mut self) {
+        self.model.restore_defaults();
+        self.autosave.sync(&self.model.draft);
+        self.confirm_restore = false;
+        self.confirm_delete = false;
+        self.rename_for.clear();
+        self.selected = self.model.draft.default_mode.clone();
+        self.write();
+    }
+
     fn undo_changes(&mut self) {
+        self.confirm_restore = false;
         self.model.undo();
         self.autosave.sync(&self.model.draft);
         self.confirm_delete = false;
@@ -545,6 +559,17 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if button(ui, self.model.can_undo(), "Undo changes").clicked() {
                         self.undo_changes();
+                    }
+                    if self.confirm_restore {
+                        if button(ui, true, "Keep").clicked() {
+                            self.confirm_restore = false;
+                        }
+                        if danger_button(ui, true, "Restore").clicked() {
+                            self.restore_defaults();
+                        }
+                        ui.label(RichText::new("Every mode, binding and tuning value goes back to Facet's defaults.").size(SIZE_META).color(WARNING));
+                    } else if button(ui, self.model.can_restore_defaults(), "Restore defaults").clicked() {
+                        self.confirm_restore = true;
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| {
                         ui.spacing_mut().interact_size.y = 0.0;

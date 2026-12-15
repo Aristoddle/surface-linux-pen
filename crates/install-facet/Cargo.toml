@@ -1,0 +1,15 @@
+[package]
+name = "install-facet"
+description = "Facet installer: one program that installs, switches on, upgrades and removes Facet."
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "install_facet"
+path = "src/main.rs"
+
+[features]
+# Carry facetd and facet inside the installer (release builds: scripts/package.sh). Without it the installer
+# takes them from its own directory, which is target/release in a source checkout.
+embed = []

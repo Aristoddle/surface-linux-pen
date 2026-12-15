@@ -81,6 +81,10 @@ pub enum Verb {
     Start,
     Stop,
     Restart,
+    /// Start at boot: `systemctl enable`. Changes unit files, so polkit asks for an admin password.
+    Enable,
+    /// Do not start at boot: `systemctl disable`.
+    Disable,
 }
 
 impl Verb {
@@ -89,7 +93,14 @@ impl Verb {
             Verb::Start => "start",
             Verb::Stop => "stop",
             Verb::Restart => "restart",
+            Verb::Enable => "enable",
+            Verb::Disable => "disable",
         }
+    }
+
+    /// Enable and Disable change what happens at boot, not whether the service runs now.
+    pub fn is_boot(self) -> bool {
+        matches!(self, Verb::Enable | Verb::Disable)
     }
 }
 
@@ -98,7 +109,22 @@ pub fn is_active_args(unit: &str) -> Vec<String> {
     vec!["is-active".to_string(), unit.to_string()]
 }
 
-/// `systemctl start|stop|restart <unit>`
+/// `systemctl is-enabled <unit>`
+pub fn is_enabled_args(unit: &str) -> Vec<String> {
+    vec!["is-enabled".to_string(), unit.to_string()]
+}
+
+/// What `systemctl is-enabled` answered: Some(true) starts at boot, Some(false) does not, None unknown or neither
+/// (static, masked, not installed).
+pub fn parse_is_enabled(out: &Output) -> Option<bool> {
+    match out.stdout.trim() {
+        "enabled" | "enabled-runtime" => Some(true),
+        "disabled" => Some(false),
+        _ => None,
+    }
+}
+
+/// `systemctl start|stop|restart|enable|disable <unit>`
 pub fn verb_args(verb: Verb, unit: &str) -> Vec<String> {
     vec![verb.word().to_string(), unit.to_string()]
 }
@@ -197,6 +223,8 @@ pub enum Event {
     Finished(Verb, Result<Output, String>),
     /// An `is-active` answer (or the failure to get one).
     Polled(Result<Output, String>),
+    /// An `is-enabled` answer (or the failure to get one).
+    BootPolled(Result<Output, String>),
 }
 
 /// The state machine. The switch follows what systemd last said; a request only adds "…ing" until it finishes.
@@ -208,6 +236,8 @@ pub struct Control {
     /// The last `is-active` could not be run. Cleared by the next one that can.
     poll_error: Option<String>,
     observed: Option<Active>,
+    /// Whether the unit starts at boot, from the last `is-enabled`. None: not known (yet).
+    boot: Option<bool>,
     pending: Option<Verb>,
     /// The last command that failed: (what was asked, systemctl's stderr). Cleared by the next request.
     error: Option<(Verb, String)>,
@@ -215,7 +245,7 @@ pub struct Control {
 
 impl Control {
     pub fn new(unit: impl Into<String>) -> Control {
-        Control { unit: unit.into(), unavailable: None, poll_error: None, observed: None, pending: None, error: None }
+        Control { unit: unit.into(), unavailable: None, poll_error: None, observed: None, boot: None, pending: None, error: None }
     }
 
     pub fn unavailable(reason: impl Into<String>) -> Control {
@@ -256,16 +286,16 @@ impl Control {
         match (self.pending, &self.observed) {
             (Some(Verb::Start | Verb::Restart), _) => State::Starting,
             (Some(Verb::Stop), _) => State::Stopping,
-            (None, None) => State::Checking,
-            (None, Some(Active::Active)) => State::On,
-            (None, Some(Active::Activating)) => State::Starting,
-            (None, Some(Active::Deactivating)) => State::Stopping,
-            (None, Some(Active::Inactive)) => State::Off,
-            (None, Some(Active::Failed)) => State::Failed(match &self.error {
+            (_, None) => State::Checking,
+            (_, Some(Active::Active)) => State::On,
+            (_, Some(Active::Activating)) => State::Starting,
+            (_, Some(Active::Deactivating)) => State::Stopping,
+            (_, Some(Active::Inactive)) => State::Off,
+            (_, Some(Active::Failed)) => State::Failed(match &self.error {
                 Some((_, text)) => text.clone(),
                 None => format!("systemd reports {} as failed. `journalctl -u {}` has the reason.", self.unit, self.unit),
             }),
-            (None, Some(Active::Other(text))) => State::Unavailable(format!("{} answered: {text}", command_line(&is_active_args(&self.unit)))),
+            (_, Some(Active::Other(text))) => State::Unavailable(format!("{} answered: {text}", command_line(&is_active_args(&self.unit)))),
         }
     }
 
@@ -291,6 +321,19 @@ impl Control {
         }
     }
 
+    /// Whether the service starts at boot, as systemd last said. None: not known.
+    pub fn boot(&self) -> Option<bool> {
+        self.boot
+    }
+
+    /// What ticking "Start at boot" would ask for. None: unknown, unavailable, or a request is running.
+    pub fn boot_toggle_verb(&self) -> Option<Verb> {
+        if self.pending.is_some() || matches!(self.state(), State::Unavailable(_)) {
+            return None;
+        }
+        self.boot.map(|on| if on { Verb::Disable } else { Verb::Enable })
+    }
+
     pub fn can_restart(&self) -> bool {
         matches!(self.state(), State::On | State::Failed(_))
     }
@@ -313,6 +356,10 @@ impl Control {
             Event::Polled(Ok(out)) => {
                 self.observed = Some(parse_is_active(&out));
                 self.poll_error = None;
+            }
+            Event::BootPolled(result) => {
+                // A failed is-enabled only hides the checkbox's state; the service switch does not depend on it.
+                self.boot = result.ok().and_then(|o| parse_is_enabled(&o));
             }
             Event::Polled(Err(e)) => {
                 // systemctl cannot be run right now: nothing is known, so nothing can be switched.
@@ -399,7 +446,10 @@ pub fn detail(state: &State, service: &Service, unit: &str) -> String {
 pub fn poll_once(control: &Mutex<Control>, runner: &dyn Runner) {
     let unit = control.lock().unwrap().unit.clone();
     let result = runner.run(SYSTEMCTL, &is_active_args(&unit), POLL_TIMEOUT);
-    control.lock().unwrap().apply(Event::Polled(result));
+    let boot = runner.run(SYSTEMCTL, &is_enabled_args(&unit), POLL_TIMEOUT);
+    let mut c = control.lock().unwrap();
+    c.apply(Event::Polled(result));
+    c.apply(Event::BootPolled(boot));
 }
 
 /// Run one request to the end, then ask systemd where things stand. The lock is not held while commands run,
@@ -412,9 +462,11 @@ pub fn run_verb(control: &Mutex<Control>, runner: &dyn Runner, verb: Verb) {
     };
     let result = runner.run(SYSTEMCTL, &verb_args(verb, &unit), VERB_TIMEOUT);
     let readback = runner.run(SYSTEMCTL, &is_active_args(&unit), POLL_TIMEOUT);
+    let boot = runner.run(SYSTEMCTL, &is_enabled_args(&unit), POLL_TIMEOUT);
     let mut c = control.lock().unwrap();
     c.apply(Event::Finished(verb, result));
     c.apply(Event::Polled(readback));
+    c.apply(Event::BootPolled(boot));
 }
 
 /// The UI's handle: a snapshot to render and a way to ask. All commands run on the worker thread.
@@ -517,6 +569,11 @@ mod tests {
         fn run(&self, program: &str, args: &[String], timeout: Duration) -> Result<Output, String> {
             assert!(timeout >= POLL_TIMEOUT, "every command gets a deadline");
             let line = format!("{program} {}", args.join(" "));
+            // The start-at-boot readback rides along with every is-active; it is scripted apart so the
+            // service-switch scripts above stay about the service. Its own test drives Control directly.
+            if args.first().map(String::as_str) == Some("is-enabled") {
+                return out(0, "enabled\n", "");
+            }
             if let Some(during) = &self.during {
                 during(&line);
             }
@@ -816,5 +873,37 @@ mod tests {
         assert_eq!(Control::fake("failed: exit 1").unwrap().detail(&healthy), "systemd reports facetd@user.service as failed.");
         assert!(Control::fake("failed").unwrap().detail(&healthy).contains("journalctl"));
         assert!(Control::fake("on").unwrap().detail(&healthy).contains("facetd 0.1.0"));
+    }
+
+    fn word(word: &str) -> Output {
+        Output { code: Some(if word == "enabled" { 0 } else { 1 }), stdout: format!("{word}\n"), stderr: String::new() }
+    }
+
+    #[test]
+    fn start_at_boot_follows_is_enabled_and_asks_for_the_opposite() {
+        assert_eq!(parse_is_enabled(&word("enabled")), Some(true));
+        assert_eq!(parse_is_enabled(&word("disabled")), Some(false));
+        assert_eq!(parse_is_enabled(&word("static")), None);
+        let mut c = Control::new(unit_name("joe"));
+        c.apply(Event::Polled(Ok(word("active"))));
+        assert_eq!(c.boot_toggle_verb(), None, "unknown until is-enabled answers");
+        c.apply(Event::BootPolled(Ok(word("disabled"))));
+        assert_eq!((c.boot(), c.boot_toggle_verb()), (Some(false), Some(Verb::Enable)));
+        c.apply(Event::Requested(Verb::Enable));
+        assert_eq!(c.state(), State::On, "a boot request does not make the service look like it is starting");
+        assert_eq!(c.boot_toggle_verb(), None, "busy while the request runs");
+        c.apply(Event::Finished(Verb::Enable, Ok(word("enabled"))));
+        c.apply(Event::BootPolled(Ok(word("enabled"))));
+        assert_eq!((c.boot(), c.boot_toggle_verb()), (Some(true), Some(Verb::Disable)));
+        c.apply(Event::BootPolled(Err("no systemctl".into())));
+        assert_eq!(c.boot(), None);
+        assert_eq!(c.state(), State::On, "a failed is-enabled leaves the service switch alone");
+    }
+
+    #[test]
+    fn boot_verbs_are_systemctl_enable_and_disable() {
+        assert_eq!(verb_args(Verb::Enable, "facetd@joe.service"), vec!["enable", "facetd@joe.service"]);
+        assert_eq!(verb_args(Verb::Disable, "facetd@joe.service"), vec!["disable", "facetd@joe.service"]);
+        assert!(Verb::Enable.is_boot() && !Verb::Start.is_boot());
     }
 }
