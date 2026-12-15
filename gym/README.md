@@ -1,7 +1,8 @@
 # Facet Gym
 
-A window for trying the pen and for proving a change works: `python3 -I gym/gym.py` (or "Facet Gym" in the app
-grid; a top-button double-click opens it too).
+A window for trying the pen and for proving a change works. Installed as `facet-gym` ("Facet Gym" in the app
+grid); from a checkout, `python3 -I gym/gym.py`. A top double-click opens it only when the settings app is not
+installed, or when a gesture is bound to `open = "gym"`. Needs Python 3 with GTK 4 (PyGObject).
 
 - **Canvas**: pressure ink in Click, pan and zoom in Nav, eraser.
 - **Side panel**: live pen picture from `/run/facet/live.sock`, pressure bar, top-button link state, and a checklist
@@ -14,14 +15,16 @@ grid; a top-button double-click opens it too).
 
 ## Hardware checks
 
-They inject input into the real device nodes through the running `facetd`, so run them only while nobody is
-using the pen: an injected stroke and a real one collide.
+**Warning: these scripts inject pen input into the live desktop.** They write synthetic events to the real
+stylus device node. Run them only on a test machine, or while nobody is using the pen and no unsaved work is open:
+an injected stroke and a real one collide, and if the mapping is not what a script expects, the injected pen can
+click or draw. They need passwordless `sudo -n` to write to the device node.
 
-| Script | Checks |
-|---|---|
-| `hw-side-double.py` | hover side double-click toggles the mode; pen/eraser flicker never reports the eraser |
-| `hw-nav.py` | side double-click enters Nav; pan and side-zoom emit wheel steps; aborts before touching if Nav was not entered |
+| Script | Needs | Checks |
+|---|---|---|
+| `hw-side-double.py` | facetd@<user> running, default mapping, in Click | hover side double-click toggles to Nav and back; pen/eraser flicker never reports the eraser. Hover only: nothing touches the screen. |
+| `hw-nav.py` | facetd@<user> running, default mapping, in Click | side double-click enters Nav; a tip drag pans and side + swipe zooms (at least 5 wheel steps); back to Click. It touches the screen only after the feed says Nav, and aborts otherwise. |
+| `scripts/e2e.sh` | facetd@<user> **stopped**, cargo, evtest | builds facetd, runs a test copy whose virtual devices the desktop ignores, and checks ink passthrough, side-drag scroll and side-tap right click. It aborts if the desktop can see the test devices. The real pen does not respond for the ~10 s it runs. |
 
-`scripts/e2e.sh` is the third check: it runs a second, test-named `facetd` whose devices are hidden from the
-desktop and checks ink passthrough, side-drag scroll and side-tap replay. The real pen is unresponsive for the
-~10 s it runs.
+Each prints its result and exits 0 on pass and 1 on fail. The two `hw-` scripts exit 2 when they skip (no stylus,
+no service, not in Click). `e2e.sh` exits 3 when it aborts before injecting.

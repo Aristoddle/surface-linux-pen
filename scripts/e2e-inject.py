@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# WARNING: this script injects pen input into the LIVE desktop's stylus device node. Run it only through
+# scripts/e2e.sh, which starts a test facetd whose output devices the desktop ignores. Run directly while the
+# normal facetd@<user> service holds the stylus, its injected strokes reach the desktop as real clicks and ink.
 """End-to-end check of facetd on real hardware without a human: inject synthetic pen events into the IPTSD stylus
 evdev node (writes to /dev/input/eventN are delivered to the grabbing reader, i.e. facetd), and record what comes out
 of "Facet Stylus" and "Facet Pointer". Run as root while facetd runs in grab mode.

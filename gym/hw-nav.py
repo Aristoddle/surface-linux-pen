@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# WARNING: this script injects pen input into the LIVE desktop. It writes synthetic events to the real stylus
+# device node through the running facetd. Run it only on a test machine or while nobody is using the pen, with no
+# unsaved work open: if the mapping differs from what it expects, the injected pen can click or draw. It needs
+# passwordless `sudo -n` and facetd@<user>.service running with the built-in default mapping (Click and Nav).
 """Hardware check of Nav on the running facetd. Injects into the stylus node: hover side double-click -> nav; a
 20 mm tip drag (pan); side + swipe up (zoom); hover side double-click -> click. Reads the live feed and facetd's
 wheel counter. The injector touches the screen only after the feed says the mode is Nav, where the tip never
@@ -50,8 +54,14 @@ side_double(); time.sleep(0.6)
 f(0.1, (1, 320, 0))
 """
 st = lambda: json.load(open("/run/facet/status.json"))
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect("/run/facet/live.sock"); s.settimeout(0.2)
-w0 = st()["wheel_steps"]
+try:
+    status0 = st()
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect("/run/facet/live.sock"); s.settimeout(0.2)
+except (OSError, ValueError) as e:
+    print(f"SKIP: facetd is not running or its feed is not readable by this user ({e})"); sys.exit(2)
+if status0.get("mode") != "click":
+    print(f"SKIP: facetd is in mode {status0.get('mode')!r}; this check starts from Click"); sys.exit(2)
+w0 = status0["wheel_steps"]
 p = subprocess.Popen(["sudo", "-n", "python3", "-I", "-c", INJECT, sty])
 buf = b""
 while p.poll() is None:

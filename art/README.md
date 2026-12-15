@@ -11,12 +11,11 @@ double-click reuses the switching clip). The frames are committed under
 Blender 5.2 LTS, headless (never the GUI), at background priority, from the repository root:
 
 ```sh
-taskpolicy -b /Applications/Blender.app/Contents/MacOS/Blender -b -P art/render_pen_clips.py -- \
-  --out crates/facet-app/assets/trainer
+nice blender -b -P art/render_pen_clips.py -- --out crates/facet-app/assets/trainer
 ```
 
-On Linux drop `taskpolicy -b` (use `nice`) and call `blender`. Then rebuild the app: `build.rs` picks the
-frames up again. `cargo test -p facet-app` checks every step has a clip of the right size that loops and that
+On macOS call `/Applications/Blender.app/Contents/MacOS/Blender` instead (`taskpolicy -b` in place of `nice`).
+Then rebuild the app: `build.rs` picks the frames up again. `cargo test -p facet-app` checks every step has a clip of the right size that loops and that
 all clips together stay under 25 MB.
 
 ## Arguments (after the `--`)

@@ -13,7 +13,7 @@
     "node": "/dev/input/event8",
     "grabbed": true
   },
-  "config_path": "/home/joe/.config/facet/facet.toml",
+  "config_path": "/home/user/.config/facet/facet.toml",
   "config_error": null,
   "last_top": "top_double",
   "frames": 1772,

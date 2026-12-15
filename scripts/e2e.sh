@@ -1,9 +1,17 @@
 #!/usr/bin/env bash
-# Hardware end-to-end test for facetd, safe to run on a live desktop:
+# WARNING: this script injects pen input into the LIVE desktop's stylus device node and runs commands as root
+# through passwordless `sudo -n`. It is built to keep the injected input away from the desktop (below), and it
+# aborts if it cannot prove that, but run it only on a test machine or with no unsaved work open.
+#
+# Needs: a Surface with iptsd running, cargo, evtest, `sudo -n`, and the normal pen service stopped first
+# (sudo systemctl stop facetd@$USER): only one process can grab the stylus.
+#
+# Hardware end-to-end test for facetd:
 #  - facetd runs in grab mode with virtual devices named "... (test)";
 #  - a temporary udev rule (in /run, gone at reboot, removed on exit) sets LIBINPUT_IGNORE_DEVICE on them,
 #    so GNOME never receives the synthetic clicks; evtest still reads them.
-#  - the real pen is unresponsive for the ~10 s this runs, then released (grab ends with the process).
+#  - the real pen is unresponsive for the ~10 s this runs, then released (grab ends with the process);
+#    start facetd@$USER again afterwards.
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 cargo build -q --manifest-path "$here/Cargo.toml" -p facetd   # never test a stale binary
@@ -28,10 +36,18 @@ default_mode = "ink"
 side_drag = "scroll"
 TOML
 sudo -n env FACET_NAME_SUFFIX=" (test)" "$bin" --status-dir "$work" --config "$work/test.toml" 2>"$work/facetd.log" &
-for _ in $(seq 50); do grep -q 'stylus .* grabbed' "$work/facetd.log" 2>/dev/null && break; sleep 0.1; done
+grabbed=0
+for _ in $(seq 50); do grep -q 'stylus .* grabbed' "$work/facetd.log" 2>/dev/null && { grabbed=1; break; }; sleep 0.1; done
+if [[ $grabbed != 1 ]]; then
+  echo "ABORT: the test facetd did not grab the stylus within 5 s (is facetd@$USER still running? stop it first)" >&2
+  cat "$work/facetd.log" >&2
+  exit 3
+fi
 sleep 0.5
 for n in "Facet Stylus (test)" "Facet Pointer (test)"; do
-  sys=$(grep -l "^$n\$" /sys/class/input/input*/name | head -1 | xargs dirname)
+  name_file=$(grep -l "^$n\$" /sys/class/input/input*/name | head -1 || true)
+  [[ -n $name_file ]] || { echo "ABORT: device \"$n\" not found" >&2; exit 3; }
+  sys=$(dirname "$name_file")
   ev=$(ls -d "$sys"/event* | head -1)
   props="$(udevadm info "/dev/input/$(basename "$ev")")"
   if [[ $props != *LIBINPUT_IGNORE_DEVICE=1* ]]; then
