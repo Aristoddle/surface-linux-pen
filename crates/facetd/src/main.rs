@@ -11,7 +11,8 @@
 
 use evdev::uinput::VirtualDevice;
 use evdev::{
-    AbsInfo, AbsoluteAxisCode, AttributeSet, Device, EventType, InputEvent, KeyCode, PropType, RelativeAxisCode,
+    AbsInfo, AbsoluteAxisCode, AttributeSet, BusType, Device, EventType, InputEvent, InputId, KeyCode, PropType,
+    RelativeAxisCode,
     UinputAbsSetup,
 };
 use facet_core::{Config, DeviceStatus, Engine, Geometry, Out, PenLive, Raw, Status, Top};
@@ -145,6 +146,7 @@ fn build_clone(
     abs: &[(AbsoluteAxisCode, AbsInfo)],
     keys: &[KeyCode],
     props: &[PropType],
+    src: Option<InputId>,
 ) -> std::io::Result<VirtualDevice> {
     let mut k = AttributeSet::<KeyCode>::new();
     keys.iter().for_each(|c| k.insert(*c));
@@ -152,6 +154,12 @@ fn build_clone(
     props.iter().for_each(|c| p.insert(*c));
     let name = vname(CLONE_NAME);
     let mut b = VirtualDevice::builder()?.name(&name).with_keys(&k)?.with_properties(&p)?;
+    // Carry the real digitizer's vendor:product, so the desktop can describe the clone truthfully (libwacom entry
+    // packaging/libwacom/). The bus is USB because libwacom cannot match iptsd's BUS_VIRTUAL. Without this the clone
+    // had evdev's placeholder id 1234:5678 and GNOME called it an unknown tablet with a tilt pen and two buttons.
+    if let Some(id) = src {
+        b = b.input_id(InputId::new(BusType::BUS_USB, id.vendor(), id.product(), id.version()));
+    }
     for (code, info) in abs {
         b = b.with_absolute_axis(&UinputAbsSetup::new(*code, *info))?;
     }
@@ -388,7 +396,8 @@ fn main() {
                 );
                 live_force = true;
                 if grab {
-                    clone = match build_clone(&abs, &keys, &props) {
+                    let src_id = Device::open(&node).ok().map(|d| d.input_id());
+                    clone = match build_clone(&abs, &keys, &props, src_id) {
                         Ok(c) => Some(c),
                         Err(e) => {
                             log(format!("cannot create {CLONE_NAME}: {e}"));
