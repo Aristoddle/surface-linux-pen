@@ -14,7 +14,11 @@ use evdev::{
     AbsInfo, AbsoluteAxisCode, AttributeSet, Device, EventType, InputEvent, KeyCode, PropType, RelativeAxisCode,
     UinputAbsSetup,
 };
-use facet_core::{Config, DeviceStatus, Engine, Geometry, Out, Raw, Status, Top};
+use facet_core::{Config, DeviceStatus, Engine, Geometry, Out, PenLive, Raw, Status, Top};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::{Arc, Mutex};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -319,6 +323,32 @@ fn main() {
     }
     std::thread::spawn(move || follow_top(tx, grab));
 
+    // Live feed: clients connect to live.sock and read one PenLive JSON line per change.
+    let clients: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(vec![]));
+    {
+        let path = a.status_dir.join(facet_core::live::LIVE_SOCKET);
+        let _ = std::fs::remove_file(&path);
+        match UnixListener::bind(&path) {
+            Ok(l) => {
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666));
+                let clients = clients.clone();
+                std::thread::spawn(move || {
+                    for s in l.incoming().flatten() {
+                        let _ = s.set_write_timeout(Some(Duration::from_millis(20)));
+                        if let Ok(mut c) = clients.lock() {
+                            c.push(s);
+                        }
+                    }
+                });
+            }
+            Err(e) => log(format!("live feed disabled: cannot bind {}: {e}", path.display())),
+        }
+    }
+    let mut maxes = (9600f32, 7200f32, 4096f32);
+    let mut top_seq = 0u64;
+    let mut last_live = Instant::now();
+    let mut last_keys = (false, false, false, false);
+
     let mut clone: Option<VirtualDevice> = None;
     let mut pointer: Option<VirtualDevice> = None;
     let mut wheel = Wheel { acc_v: 0, acc_h: 0 };
@@ -341,10 +371,21 @@ fn main() {
         let msg = rx.recv_timeout(Duration::from_millis(250));
         let t = now_ms();
         let mut outs: Vec<Out> = vec![];
+        let mut live_force = false;
+        let mut frame_seen = false;
         match msg {
             Ok(Msg::StylusAttached { node, abs, keys, props }) => {
                 // New device instance (first start, resume, iptsd restart): fresh engine state, same config.
                 engine = Engine::new(engine.config().clone(), geometry(&abs), t);
+                let max_of = |code: AbsoluteAxisCode, d: f32| {
+                    abs.iter().find(|(c, _)| *c == code).map(|(_, i)| i.maximum() as f32).filter(|m| *m > 0.0).unwrap_or(d)
+                };
+                maxes = (
+                    max_of(AbsoluteAxisCode::ABS_X, 9600.0),
+                    max_of(AbsoluteAxisCode::ABS_Y, 7200.0),
+                    max_of(AbsoluteAxisCode::ABS_PRESSURE, 4096.0),
+                );
+                live_force = true;
                 if grab {
                     clone = match build_clone(&abs, &keys, &props) {
                         Ok(c) => Some(c),
@@ -376,6 +417,7 @@ fn main() {
             Ok(Msg::StylusEvent(raw)) => {
                 if raw.kind == 0 {
                     status.frames += 1;
+                    frame_seen = true;
                 }
                 outs = engine.on_stylus(raw, t);
             }
@@ -391,6 +433,8 @@ fn main() {
             Ok(Msg::Top(g)) => {
                 log(format!("{} in mode {}", g.name(), engine.mode()));
                 status.last_top = Some(g.name().into());
+                top_seq += 1;
+                live_force = true;
                 outs = engine.on_top(g, t);
                 dirty = true;
             }
@@ -467,7 +511,32 @@ fn main() {
                     status.mode = to;
                     status.mode_label = label;
                     dirty = true;
+                    live_force = true;
                 }
+            }
+        }
+
+        let pv = engine.pen();
+        let keys = (pv.in_range, pv.touch, pv.side, pv.rubber);
+        if live_force || keys != last_keys || (frame_seen && last_live.elapsed() >= Duration::from_millis(16)) {
+            last_keys = keys;
+            last_live = Instant::now();
+            let line = PenLive {
+                t_ms: t,
+                in_range: pv.in_range,
+                touching: pv.touch,
+                eraser: pv.rubber,
+                side: pv.side,
+                pressure: (pv.pressure as f32 / maxes.2).clamp(0.0, 1.0),
+                x: (pv.x as f32 / maxes.0).clamp(0.0, 1.0),
+                y: (pv.y as f32 / maxes.1).clamp(0.0, 1.0),
+                mode: engine.mode().to_string(),
+                last_top: status.last_top.clone(),
+                top_seq,
+            }
+            .to_line();
+            if let Ok(mut c) = clients.lock() {
+                c.retain_mut(|s| s.write_all(line.as_bytes()).is_ok());
             }
         }
 
