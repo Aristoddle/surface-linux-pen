@@ -3,6 +3,7 @@
 //! and state is never carried by colour alone (every dot sits next to words).
 
 mod pen_page;
+mod trainer_page;
 
 use crate::control;
 use crate::edit::{self, DeleteBlocked, EditModel, Gesture, GESTURES};
@@ -57,8 +58,14 @@ pub struct App {
     notice: Option<(bool, String)>,
     sys_source: Source,
     sys: SystemInfo,
+    /// The Trainer page's feed, session and clip. Made the first time the page is opened.
+    trainer: Option<trainer_page::Trainer>,
     shot: Option<PathBuf>,
     shot_scroll: Option<f32>,
+    /// `FACET_SHOT_DELAY_MS`: take the screenshot this long after start (for states that take time to reach).
+    shot_after: Duration,
+    shot_asked: bool,
+    started: Instant,
     frames: u32,
 }
 
@@ -98,7 +105,11 @@ impl App {
             notice: None,
             sys_source: system::source(cfg!(target_os = "linux"), env("FACET_SYSROOT")),
             sys: SystemInfo::default(),
+            trainer: None,
             shot_scroll: env("FACET_SCROLL").and_then(|v| v.parse().ok()),
+            shot_after: Duration::from_millis(env("FACET_SHOT_DELAY_MS").and_then(|v| v.trim().parse().ok()).unwrap_or(0)),
+            shot_asked: false,
+            started: Instant::now(),
             frames: 0,
             shot,
         };
@@ -374,8 +385,9 @@ impl App {
                 }
             }
 
-            // The Pen page shows the devices next to the service switch and the last gesture on the picture.
-            if self.page == Page::Pen {
+            // The Pen page shows the devices next to the service switch and the last gesture on the picture;
+            // the Trainer page shows the pen's live state itself.
+            if matches!(self.page, Page::Pen | Page::Trainer) {
                 return;
             }
             ui.columns(3, |cols| {
@@ -912,7 +924,13 @@ impl eframe::App for App {
                 });
             });
         }
+        if self.page != Page::Trainer {
+            self.trainer_hidden();
+        }
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| match (self.page, self.advanced) {
+            (Page::Trainer, _) => {
+                self.page_scroll().show(ui, |ui| self.trainer_page(ui));
+            }
             (Page::Pen, _) => {
                 self.page_scroll().show(ui, |ui| self.pen_page(ui));
             }
@@ -943,7 +961,8 @@ impl App {
     fn screenshot(&mut self, ctx: &egui::Context) {
         let Some(path) = self.shot.clone() else { return };
         self.frames += 1;
-        if self.frames == 8 {
+        if self.frames >= 8 && !self.shot_asked && self.started.elapsed() >= self.shot_after {
+            self.shot_asked = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
         }
         let image = ctx.input(|i| {

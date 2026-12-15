@@ -1,8 +1,10 @@
-//! Facet settings app. All logic lives in `paths`, `nav`, `service`, `control`, `pen`, `edit`, `store` and `system`
-//! (unit-tested, no UI); `theme` and `ui` only render.
+//! Facet settings app. All logic lives in `paths`, `nav`, `service`, `control`, `pen`, `edit`, `store`, `system`,
+//! `live`, `trainer` and `clip` (unit-tested, no UI); `theme` and `ui` only render.
 
+mod clip;
 mod control;
 mod edit;
+mod live;
 mod nav;
 mod paths;
 mod pen;
@@ -10,11 +12,17 @@ mod service;
 mod store;
 mod system;
 mod theme;
+mod trainer;
 mod ui;
 
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
+    // `facet --clip-stats`: decode every Trainer clip once and print how long the frames took. No window.
+    if std::env::args().any(|a| a == "--clip-stats") {
+        print!("{}", clip::stats_report());
+        return Ok(());
+    }
     let shot = paths::os_env("FACET_SHOT").filter(|s| !s.is_empty());
     // Window sizes are in desktop points; the UI is zoomed by `scale`, so size the window to keep the same layout.
     let scale = paths::ui_scale(paths::os_env, cfg!(target_os = "linux"));

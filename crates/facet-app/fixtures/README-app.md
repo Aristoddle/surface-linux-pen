@@ -9,6 +9,9 @@ Used by the unit tests and for running the app without pen hardware.
 | `status-config-error.json` | facetd alive, last reload failed (`config_error` set), top button asleep. |
 | `facet.toml` | A valid three-mode config (ink, zoom, precise). |
 | `sysroot/` | A small `/sys` + `/proc` tree shaped like joe-surface (values invented) for the System page. |
+| `live/synthetic-<step>.jsonl` | SYNTHETIC live pen feed, one file per Trainer step: computed lines shaped like facetd's `live.sock` output, not recorded from a pen. |
+| `live/synthetic-full-run.jsonl` | SYNTHETIC: every Trainer step in order, 2.5 s apart, so a replay walks the whole Trainer. |
+| `live/make_synthetic.py` | Writes the files above (`python3 crates/facet-app/fixtures/live/make_synthetic.py`). |
 
 The status fixtures carry fixed timestamps, so pin the clock when showing them:
 
@@ -29,7 +32,10 @@ Development switches (none are needed on the Surface):
 | `FACET_CONFIG` | config file to edit instead of `~/.config/facet/facet.toml` |
 | `FACET_NOW_MS` | freeze the clock used for the 15 s freshness check |
 | `FACET_SYSROOT` | read the System page from this directory instead of `/`; the page labels it as fixture data |
-| `FACET_PAGE` | page to open: `pen` (default), `modes` or `tuning` (both under Advanced), `system` |
+| `FACET_PAGE` | page to open: `pen` (default), `trainer`, `modes` or `tuning` (both under Advanced), `system` |
+| `FACET_LIVE` | live pen feed socket to read instead of `/run/facet/live.sock` |
+| `FACET_LIVE_REPLAY` | play this `.jsonl` recording of `PenLive` lines instead of a socket, each line at its own timestamp; the Trainer page says it is a recording |
+| `FACET_TRAINER_STEP` | Trainer: open at this step (`hover`, `tap`, `pressure`, `side-hover`, `side-tap`, `side-drag`, `eraser`, `top-single`, `top-double`, `top-hold`, `zoom`) |
 | `FACET_HOTSPOT` | Pen page: open this part's panel at start: `tip`, `side`, `eraser`, `top` |
 | `FACET_FAKE_SERVICE` | show the service switch in a fixed state and run nothing: `on`, `off`, `starting`, `stopping`, `checking`, `failed[: stderr]`, `start-refused[: stderr]`, `unavailable[: reason]` |
 | `FACET_SELECT` | mode to select on the Modes page |
@@ -38,6 +44,9 @@ Development switches (none are needed on the Surface):
 | `FACET_SCROLL` | with `FACET_SHOT`: start the page scrolled down by this many px |
 | `FACET_SHOT_EDIT` | with `FACET_SHOT`: apply a sample tuning edit to the draft, to capture the unsaved state |
 | `FACET_SHOT_SAVE` | with `FACET_SHOT_EDIT`: also press Save, to exercise the write path end to end |
+| `FACET_SHOT_DELAY_MS` | with `FACET_SHOT`: take the picture this long after start, for states a replay takes time to reach |
+| `FACET_SHOT_SKIP` | with `FACET_SHOT`: Trainer steps (comma-separated keys) skipped on arrival, as if Skip were pressed |
+| `FACET_CLIP_FRAME` | with `FACET_SHOT`: hold the Trainer clip on this frame number |
 | `FACET_SHOT` | write a PNG of the window to this path after a few frames, then quit (window opens without taking focus) |
 
 The service switch runs `systemctl` only on Linux, only outside `FACET_SHOT` runs and only without
@@ -45,3 +54,9 @@ The service switch runs `systemctl` only on Linux, only outside `FACET_SHOT` run
 machine with a fake command runner and never run `systemctl`; one test runs `/bin/sh` to check the real
 runner's exit code, output and deadline handling.
 `screenshots/pen-page.sh` regenerates the `2x-` Pen page screenshots from `status.json` and `facet.toml` here.
+
+The Trainer page reads the live feed on a worker thread (`live`), judges each step with pure detectors
+(`trainer`, thresholds in `trainer::LIMITS`) and plays clips embedded from `assets/trainer/` (`clip`; rendered
+by `art/render_pen_clips.py`, see `art/README.md`). `facet --clip-stats` decodes every clip once and prints
+the per-frame decode time; run it on the Surface to see what playback costs there.
+`screenshots/trainer-page.sh` regenerates the `3x-` Trainer screenshots from the synthetic recordings.
