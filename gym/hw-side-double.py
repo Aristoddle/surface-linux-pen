@@ -1,16 +1,28 @@
 #!/usr/bin/env python3
+# WARNING: this script injects pen input into the LIVE desktop. It writes synthetic events to the real stylus
+# device node through the running facetd. Run it only on a test machine or while nobody is using the pen, with no
+# unsaved work open: if the mapping differs from what it expects, the injected pen can click or draw. It needs
+# passwordless `sudo -n` and facetd@<user>.service running with the built-in default mapping (Click and Nav).
 """Hardware check of the side double-click on the running facetd: inject hover + two quick side clicks (twice) into
 the stylus node and read the mode from the live feed. Hover only: nothing touches, and the clicks are swallowed, so
 the desktop sees nothing. Also injects pen/eraser flicker and checks the feed never reports the eraser."""
 import json, re, socket, subprocess, sys, time
 
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.connect("/run/facet/live.sock")
-s.settimeout(0.2)
 node = None
 for b in open("/proc/bus/input/devices").read().split("\n\n"):
     if 'N: Name="IPTSD Virtual Stylus' in b:
         node = "/dev/input/" + re.search(r"event\d+", b).group(0)
+if not node:
+    print("SKIP: no IPTSD stylus device"); sys.exit(2)
+try:
+    start_mode = json.load(open("/run/facet/status.json"))["mode"]
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect("/run/facet/live.sock")
+except (OSError, ValueError, KeyError) as e:
+    print(f"SKIP: facetd is not running or its feed is not readable by this user ({e})"); sys.exit(2)
+if start_mode != "click":
+    print(f"SKIP: facetd is in mode {start_mode!r}; this check starts from Click"); sys.exit(2)
+s.settimeout(0.2)
 INJECT = r'''
 import os, struct, sys, time
 fd = os.open(sys.argv[1], os.O_WRONLY)

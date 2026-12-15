@@ -1,6 +1,6 @@
 # The pen, as it works today
 
-The Surface Pen on a Surface Laptop 1, as mapped by `facetd`. Last changed 2026-12-14. The mapping lives in
+The Surface Pen on a Surface Laptop 1, as mapped by `facetd`. The mapping lives in
 `~/.config/facet/facet.toml` (the built-in default is `DEFAULT_TOML` in `crates/facet-core/src/config.rs`);
 the service reloads it about a second after a save.
 
@@ -23,12 +23,13 @@ Needs the pen's Bluetooth link; everything above does not.
 
 | Gesture | Does (default) |
 |---|---|
-| Double-click | opens the pen panel (pen state and the checklist) |
+| Double-click | opens the settings app (`facet`), through `facet-session` |
 | Hold | takes a screenshot: presses `Print`, which opens GNOME's screenshot UI |
 | Single click | free |
 
 The pen hangs up its Bluetooth link after about two minutes idle. The next click wakes it quickly unless the pen
-has been away for about 15 minutes or out of range. The panel shows "Top button: asleep" while the link is down.
+has been away for about 15 minutes or out of range. The settings app shows the top button as asleep while the link
+is down.
 
 ## Make the buttons yours
 
@@ -39,12 +40,13 @@ Four gestures can be bound, per mode, in `~/.config/facet/facet.toml`: `side_dou
 |---|---|---|
 | `keys` | `top_hold = { keys = "ctrl+shift+s" }` | facetd, through a virtual keyboard ("Facet Keys") |
 | `run` | `top_single = { run = "flatpak run com.github.flxzt.rnote" }` | `facet-session`, as you, never as root |
-| `open` | `top_double = { open = "panel" }` | `facet-session` |
+| `open` | `top_double = { open = "panel" }` (the settings app; `"gym"` opens Facet Gym) | `facet-session` |
 | `goto` | `side_double = { goto = "nav" }` | facetd (mode switch) |
 
-Key names: `ctrl shift alt super`, letters, digits, `F1`..`F24`, `Print Esc Tab Enter Space Backspace Delete Insert
-Home End PageUp PageDown Up Down Left Right`, `VolumeUp VolumeDown Mute PlayPause Next Previous`. A name that is
-not a key is rejected when the file is saved, and the service keeps the previous config and says which part.
+Key names (any case): `ctrl shift alt super`, letters, digits, `F1`..`F24`, `Print Esc Tab Enter Space Backspace
+Delete Insert Home End PageUp PageDown Up Down Left Right`, `Minus Equal Comma Period Slash`, `VolumeUp VolumeDown
+Mute PlayPause Next Previous`. Up to six keys per chord. A name that is not a key is rejected: the settings app
+flags it before saving, and the service keeps the previous config and reports which part in `status.json`.
 
 If `top_hold` is unbound in a mode other than the default, it returns to the default mode, so there is always a
 way back.
@@ -55,7 +57,7 @@ way back.
 - **Side double-click is the mode switch** because swapping between panning and clicking is the frequent move and
   must not need a flip. Cost: a hovering single side click waits 0.4 s to see whether a second follows. Side +
   touching the screen is never delayed.
-- **Nav never clicks.** A tap that sometimes clicks makes panning nervous. Joe chose the full switch.
+- **Nav never clicks.** A tap that sometimes clicks makes panning nervous, so Nav is a full switch.
 - **The top button is not a modifier.** The pen decides single/double/hold itself and reports once, after release.
   Only the side button can be held while moving.
 - **Zoom holds Ctrl for the whole drag.** Pressing Ctrl around each wheel step lost the modifier on most steps
@@ -70,24 +72,24 @@ way back.
 
 ## Apps that ignore the pen
 
-A Wayland app built without tablet support gets no pen input at all on GNOME. Koma (winit 0.30) is one: its
-launcher runs it through XWayland (`env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET`), where the pen is a mouse pointer.
+A Wayland app built without tablet support gets no pen input at all on GNOME. Apps built on winit 0.30 are an
+example. Running such an app through XWayland (`env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET <app>`) works: there the
+pen is a mouse pointer.
 
 ## Pieces
 
 | Piece | Runs as | Does |
 |---|---|---|
-| `facetd@joe.service` | root, sandboxed | grabs the stylus, emits "Facet Stylus" + "Facet Pointer", writes `/run/facet/status.json` (world-readable: mode and health only) and the live feed `/run/facet/live.sock` (owner-only: pen position and bound commands, readable by the pen's user) |
-| `facet-session.service` (user) | you | reads the live feed; opens the panel for gestures bound to `open = "panel"` |
-| `gym/gym.py` (Facet Gym) | you | the test gym, and the pen panel for now: canvas, live pen picture, self-ticking checklist; logs what the window received next to what facetd reported, to `~/.local/state/facet/gym-*.jsonl` |
+| `facetd@<user>.service` | root, sandboxed | grabs the stylus, emits "Facet Stylus", "Facet Pointer" and "Facet Keys", writes `/run/facet/status.json` (world-readable: mode and health only) and the live feed `/run/facet/live.sock` (mode 0600, handed to the owner of `~/.config/facet`: pen position and bound commands) |
+| `facet-session.service` (user) | you | reads the live feed; carries out `open` and `run` bindings |
+| `facet` (settings app) | you | the pen page lit from the live feed, bindings, modes, tuning, the gesture trainer, the service on/off switch |
+| `facet-gym` (Facet Gym) | you | test window: canvas, live pen picture, self-ticking checklist; logs what the window received next to what facetd reported, to `~/.local/state/facet/gym-*.jsonl` |
 | `/etc/libwacom/facet-surface-*.{tablet,stylus}` | - | tells GNOME the clone is a Surface Pen (pressure, one button, eraser, no tilt) |
 
-Stop `facetd@joe` and the plain pen is back.
+Stop `facetd@<user>` and the plain pen is back.
 
 ## Not done
 
 - Handwriting to text (a write-in box, as on the early Surfaces). Candidate for top single click.
-- The pen panel should become the Facet app's pen page (lanzone-studio's PR #2) once that is merged.
-- `facetd@joe` is not enabled at boot; `facet-session` and the Koma launcher edit are local installs, not yet in
-  the fleet dotfiles.
+- Tested on one machine only: a Surface Laptop 1 with GNOME on Wayland.
 - The first top click after the pen sleeps: not measured whether it is delivered or only wakes the link.
