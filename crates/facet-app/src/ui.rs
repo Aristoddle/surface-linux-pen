@@ -2,43 +2,23 @@
 //! Pen and touch rules: every target is at least 44 px (`theme::TARGET`), nothing is revealed by hover,
 //! and state is never carried by colour alone (every dot sits next to words).
 
+mod pen_page;
+
+use crate::control;
 use crate::edit::{self, DeleteBlocked, EditModel, Gesture, GESTURES};
+use crate::nav::{self, Advanced, Page};
+use crate::pen::{self, Hotspot};
 use crate::service::{self, Service};
 use crate::store::{self, Loaded};
 use crate::system::{self, Source, SystemInfo};
 use crate::theme::*;
 use crate::paths;
 use eframe::egui::{self, text::LayoutJob, Align, Color32, FontId, Layout, Margin, RichText, Sense, TextFormat};
-use facet_core::{DeviceStatus, DragAction, Tuning};
+use facet_core::{DeviceStatus, Mode, Tuning};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_millis(1000);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Page {
-    Modes,
-    Tuning,
-    System,
-}
-
-impl Page {
-    const ALL: [Page; 3] = [Page::Modes, Page::Tuning, Page::System];
-    fn title(self) -> &'static str {
-        match self {
-            Page::Modes => "Modes",
-            Page::Tuning => "Tuning",
-            Page::System => "System",
-        }
-    }
-    fn from_env(v: Option<String>) -> Page {
-        match v.as_deref() {
-            Some("tuning") => Page::Tuning,
-            Some("system") => Page::System,
-            _ => Page::Modes,
-        }
-    }
-}
 
 /// Edits collected while the mode editor borrows the draft, applied afterwards.
 enum Action {
@@ -61,6 +41,13 @@ pub struct App {
     service: Service,
     last_poll: Option<Instant>,
     page: Page,
+    advanced: Advanced,
+    /// The service switch: a snapshot to draw and a way to ask. Its commands run on a worker thread.
+    control: control::Handle,
+    /// The switch shows a fixed state from `FACET_FAKE_SERVICE`.
+    fake_service: bool,
+    /// The part of the pen whose panel is open on the Pen page.
+    hotspot: Option<Hotspot>,
     selected: String,
     rename_for: String,
     rename_buf: String,
@@ -76,8 +63,15 @@ pub struct App {
 }
 
 impl App {
-    pub fn from_env(shot: Option<PathBuf>) -> App {
+    pub fn from_env(shot: Option<PathBuf>, ctx: egui::Context) -> App {
         let env = paths::os_env;
+        let (page, advanced) = nav::start(env("FACET_PAGE").as_deref());
+        // A screenshot run never gets a live switch: `plan` refuses, so systemctl is not started.
+        let available = control::availability(cfg!(target_os = "linux"), control::os_name(std::env::consts::OS), env("USER"), control::on_path(env("PATH"), control::SYSTEMCTL));
+        let (control, fake_service) = match control::plan(env("FACET_FAKE_SERVICE").as_deref(), shot.is_some(), available) {
+            control::Plan::Live(c) => (control::Handle::spawn(c, Box::new(control::OsRunner), move || ctx.request_repaint()), false),
+            control::Plan::Fixed { control, fake } => (control::Handle::fixed(control), fake),
+        };
         let cfg_path = paths::config_path(env);
         let loaded = store::load(&cfg_path);
         let model = EditModel::new(loaded.config().cloned());
@@ -91,7 +85,11 @@ impl App {
             disk_changed: false,
             service: Service::Missing,
             last_poll: None,
-            page: Page::from_env(env("FACET_PAGE")),
+            page,
+            advanced,
+            control,
+            fake_service,
+            hotspot: env("FACET_HOTSPOT").and_then(|k| Hotspot::from_key(&k)),
             selected,
             rename_for: String::new(),
             rename_buf: String::new(),
@@ -534,9 +532,7 @@ impl App {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 4.0;
             ui.label(RichText::new("Safety rule").strong());
-            ui.label(format!(
-                "Holding the top button always returns to the default mode ({default_label}) from any other mode, whatever is configured here. A mode can never trap the pen."
-            ));
+            ui.label(pen::safety_rule(&default_label));
         });
 
         let Some(mode) = self.model.draft.modes.get_mut(&name) else { return };
@@ -573,54 +569,13 @@ impl App {
         card(ui, |ui| {
             section(ui, "Side button + drag");
             note(ui, "What happens when you hold the side button and drag the pen on the screen.");
-            ui.horizontal_wrapped(|ui| {
-                for (a, title) in [(DragAction::Passthrough, "Right click"), (DragAction::Scroll, "Scroll"), (DragAction::Zoom, "Zoom")] {
-                    if chip(ui, mode.side_drag == a, title).clicked() {
-                        mode.side_drag = a;
-                    }
-                }
-            });
-            note(ui, match mode.side_drag {
-                DragAction::Passthrough => "The side button stays what the hardware sends: a right click.",
-                DragAction::Scroll => "The page follows the pen, up/down and left/right. Side + tap without moving is still a right click.",
-                DragAction::Zoom => "Drag up to zoom in, down to zoom out (Ctrl + wheel). Side + tap without moving is still a right click.",
-            });
+            side_drag_editor(ui, mode);
         });
 
         card(ui, |ui| {
             section(ui, "Top button");
             note(ui, "Each gesture can switch to a mode. The pen reports a gesture once, after you let go.");
-            for g in GESTURES {
-                ui.add_space(4.0);
-                ui.label(RichText::new(g.title()).strong());
-                if g == Gesture::Hold && !is_default {
-                    text_row(ui, |ui| {
-                        dot(ui, ACCENT);
-                        ui.label(format!("Always returns to {default_label} (safety rule). Not configurable outside the default mode."));
-                    });
-                    if let Some(stored) = g.goto(mode).map(str::to_string) {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(meta(format!("facet.toml also says top_hold switches to \"{stored}\" here. The service ignores it.")));
-                            if button(ui, true, "Remove it").clicked() {
-                                g.set_goto(mode, None);
-                            }
-                        });
-                    }
-                    continue;
-                }
-                let current = g.goto(mode).map(str::to_string);
-                ui.horizontal_wrapped(|ui| {
-                    if chip(ui, current.is_none(), "Nothing").clicked() {
-                        g.set_goto(mode, None);
-                    }
-                    for (n, label) in &labels {
-                        let text = if *n == name { format!("{label} (this mode)") } else { label.clone() };
-                        if chip(ui, current.as_deref() == Some(n.as_str()), &text).clicked() {
-                            g.set_goto(mode, Some(n));
-                        }
-                    }
-                });
-            }
+            top_gesture_editor(ui, mode, &name, is_default, &default_label, &labels, None);
         });
 
         card(ui, |ui| {
@@ -731,6 +686,60 @@ impl App {
             }
             None => {}
         }
+    }
+}
+
+// ---------- shared by the Pen page and the mode editor ----------
+
+/// The side button + drag choice of one mode.
+fn side_drag_editor(ui: &mut egui::Ui, mode: &mut Mode) {
+    ui.horizontal_wrapped(|ui| {
+        for a in pen::SIDE_ACTIONS {
+            if chip(ui, mode.side_drag == a, pen::side_title(a)).clicked() {
+                mode.side_drag = a;
+            }
+        }
+    });
+    note(ui, pen::side_explain(mode.side_drag));
+}
+
+/// One row per top-button gesture: its name, then where it goes (Nothing, or a mode).
+/// `lines`: a plain sentence per gesture to show under its row.
+fn top_gesture_editor(ui: &mut egui::Ui, mode: &mut Mode, name: &str, is_default: bool, default_label: &str, labels: &[(String, String)], lines: Option<&[String; 3]>) {
+    for (i, g) in GESTURES.into_iter().enumerate() {
+        if g == Gesture::Hold && !is_default {
+            ui.label(RichText::new(g.title()).strong().color(TEXT));
+            text_row(ui, |ui| {
+                dot(ui, ACCENT);
+                ui.label(format!("Always returns to {default_label} (safety rule). Not configurable outside the default mode."));
+            });
+            if let Some(stored) = g.goto(mode).map(str::to_string) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(meta(format!("facet.toml also says top_hold switches to \"{stored}\" here. The service ignores it.")));
+                    if button(ui, true, "Remove it").clicked() {
+                        g.set_goto(mode, None);
+                    }
+                });
+            }
+            continue;
+        }
+        let current = g.goto(mode).map(str::to_string);
+        ui.horizontal_wrapped(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(118.0, TARGET), Sense::hover());
+            ui.painter().text(rect.left_center(), egui::Align2::LEFT_CENTER, g.title(), FontId::proportional(SIZE_BODY), TEXT);
+            if chip(ui, current.is_none(), "Nothing").clicked() {
+                g.set_goto(mode, None);
+            }
+            for (n, label) in labels {
+                let text = if n == name { format!("{label} (this mode)") } else { label.clone() };
+                if chip(ui, current.as_deref() == Some(n.as_str()), &text).clicked() {
+                    g.set_goto(mode, Some(n));
+                }
+            }
+            if let Some(lines) = lines {
+                ui.label(meta(lines[i].clone()));
+            }
+        });
     }
 }
 
@@ -881,12 +890,28 @@ impl eframe::App for App {
         self.header(ctx);
         self.save_bar(ctx);
         let frame = egui::Frame::new().fill(CANVAS).inner_margin(Margin::same(SP_XL as i8));
-        egui::CentralPanel::default().frame(frame).show(ctx, |ui| match self.page {
-            Page::Modes => self.modes_page(ui),
-            Page::Tuning => {
+        if self.page == Page::Advanced {
+            let tabs = egui::Frame::new().fill(CANVAS).inner_margin(Margin { left: SP_XL as i8, right: SP_XL as i8, top: SP_LG as i8, bottom: 0 });
+            egui::TopBottomPanel::top("advanced_tabs").frame(tabs).show_separator_line(false).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    for a in Advanced::ALL {
+                        if chip_tab(ui, self.advanced == a, a.title()).clicked() {
+                            self.advanced = a;
+                        }
+                    }
+                    ui.label(meta("Every mode and the speed settings. The Pen page covers the default mode."));
+                });
+            });
+        }
+        egui::CentralPanel::default().frame(frame).show(ctx, |ui| match (self.page, self.advanced) {
+            (Page::Pen, _) => {
+                self.page_scroll().show(ui, |ui| self.pen_page(ui));
+            }
+            (Page::Advanced, Advanced::Modes) => self.modes_page(ui),
+            (Page::Advanced, Advanced::Tuning) => {
                 self.page_scroll().show(ui, |ui| tuning_page(ui, &mut self.model.draft.tuning));
             }
-            Page::System => {
+            (Page::System, _) => {
                 self.page_scroll().show(ui, |ui| system_page(ui, &self.sys_source, &self.sys));
             }
         });

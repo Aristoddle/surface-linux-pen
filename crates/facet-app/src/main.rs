@@ -1,8 +1,11 @@
-//! Facet settings app. All logic lives in `paths`, `service`, `edit`, `store` and `system` (unit-tested, no UI);
-//! `theme` and `ui` only render.
+//! Facet settings app. All logic lives in `paths`, `nav`, `service`, `control`, `pen`, `edit`, `store` and `system`
+//! (unit-tested, no UI); `theme` and `ui` only render.
 
+mod control;
 mod edit;
+mod nav;
 mod paths;
+mod pen;
 mod service;
 mod store;
 mod system;
@@ -39,7 +42,7 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
             cc.egui_ctx.set_zoom_factor(scale);
-            Ok(Box::new(ui::App::from_env(shot.map(Into::into))))
+            Ok(Box::new(ui::App::from_env(shot.map(Into::into), cc.egui_ctx.clone())))
         }),
     )
 }
