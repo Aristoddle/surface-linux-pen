@@ -19,6 +19,7 @@ use facet_core::{Config, DeviceStatus, Engine, Geometry, Out, PenLive, Raw, Stat
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -29,9 +30,10 @@ const TOP_NAME: &str = "Surface Pen Keyboard";
 const CLONE_NAME: &str = "Facet Stylus";
 const POINTER_NAME: &str = "Facet Pointer";
 const KEYS_NAME: &str = "Facet Keys";
+const MAX_LIVE_CLIENTS: usize = 16;
 
 enum Msg {
-    StylusAttached { node: String, abs: Vec<(AbsoluteAxisCode, AbsInfo)>, keys: Vec<KeyCode>, props: Vec<PropType> },
+    StylusAttached { node: String, abs: Vec<(AbsoluteAxisCode, AbsInfo)>, keys: Vec<KeyCode>, props: Vec<PropType>, id: evdev::InputId },
     StylusEvent(Raw),
     StylusDetached,
     TopAttached(String),
@@ -39,6 +41,30 @@ enum Msg {
     TopDetached,
 }
 
+/// Milliseconds since the service started, from the monotonic clock. All gesture timing uses this, so a
+/// wall-clock step (NTP, resume) cannot stretch or shrink a double-click window.
+fn mono_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Press or release the Ctrl that turns wheel steps into zoom. `down` follows the device: it only changes when
+/// the event was actually sent, so a failed release is retried at the next opportunity.
+fn set_ctrl(pointer: &mut Option<VirtualDevice>, down: &mut bool, want: bool) {
+    if *down == want {
+        return;
+    }
+    let Some(p) = pointer.as_mut() else {
+        *down = false;
+        return;
+    };
+    match p.emit(&[InputEvent::new(EventType::KEY.0, KeyCode::KEY_LEFTCTRL.0, want as i32)]) {
+        Ok(()) => *down = want,
+        Err(e) => log(format!("could not {} Ctrl: {e}", if want { "press" } else { "release" })),
+    }
+}
+
+/// Wall-clock milliseconds, for timestamps people read (status.json, the live feed).
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
@@ -68,6 +94,7 @@ fn follow_stylus(tx: Sender<Msg>, grab: bool) {
         };
         let keys = dev.supported_keys().map(|k| k.iter().collect()).unwrap_or_default();
         let props = dev.properties().iter().collect();
+        let id = dev.input_id();
         if grab {
             if let Err(e) = dev.grab() {
                 log(format!("stylus grab failed ({e}); retrying"));
@@ -76,7 +103,7 @@ fn follow_stylus(tx: Sender<Msg>, grab: bool) {
             }
         }
         let node = path.display().to_string();
-        if tx.send(Msg::StylusAttached { node, abs, keys, props }).is_err() {
+        if tx.send(Msg::StylusAttached { node, abs, keys, props, id }).is_err() {
             return;
         }
         'read: loop {
@@ -89,10 +116,17 @@ fn follow_stylus(tx: Sender<Msg>, grab: bool) {
                         }
                     }
                 }
-                Err(_) => break 'read, // ENODEV on resume / iptsd restart
+                Err(e) => {
+                    // ENODEV is the normal case: resume, or iptsd restarted.
+                    if e.raw_os_error() != Some(19) {
+                        log(format!("stylus read failed: {e}"));
+                    }
+                    break 'read;
+                }
             }
         }
         let _ = tx.send(Msg::StylusDetached);
+        std::thread::sleep(Duration::from_millis(250));
     }
 }
 
@@ -330,7 +364,7 @@ fn main() {
         }
         None => Config::default(),
     };
-    let mut engine = Engine::new(cfg, Geometry { x_units_per_mm: 34.0, y_units_per_mm: 38.0 }, now_ms());
+    let mut engine = Engine::new(cfg, Geometry { x_units_per_mm: 34.0, y_units_per_mm: 38.0 }, mono_ms());
 
     let (tx, rx): (Sender<Msg>, Receiver<Msg>) = mpsc::channel();
     {
@@ -341,25 +375,36 @@ fn main() {
 
     // Live feed: clients connect to live.sock and read one PenLive JSON line per change.
     let clients: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(vec![]));
+    let new_client = Arc::new(AtomicBool::new(false));
     {
         let path = a.status_dir.join(facet_core::live::LIVE_SOCKET);
         let _ = std::fs::remove_file(&path);
         match UnixListener::bind(&path) {
             Ok(l) => {
                 let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666));
-                let clients = clients.clone();
+                let (clients, new_client) = (clients.clone(), new_client.clone());
                 std::thread::spawn(move || {
-                    for s in l.incoming().flatten() {
-                        let _ = s.set_write_timeout(Some(Duration::from_millis(20)));
+                    for s in l.incoming() {
+                        let Ok(s) = s else {
+                            std::thread::sleep(Duration::from_millis(200)); // e.g. out of file descriptors
+                            continue;
+                        };
+                        // Never let a reader that stopped reading stall the pen: a full buffer drops the client.
+                        let _ = s.set_nonblocking(true);
                         if let Ok(mut c) = clients.lock() {
+                            if c.len() >= MAX_LIVE_CLIENTS {
+                                c.remove(0);
+                            }
                             c.push(s);
                         }
+                        new_client.store(true, Ordering::Relaxed); // the main loop sends it the current state
                     }
                 });
             }
             Err(e) => log(format!("live feed disabled: cannot bind {}: {e}", path.display())),
         }
     }
+    let mut geom = Geometry { x_units_per_mm: 34.0, y_units_per_mm: 38.0 };
     let mut maxes = (9600f32, 7200f32, 4096f32);
     let mut top_seq = 0u64;
     let mut last_live = Instant::now();
@@ -389,14 +434,15 @@ fn main() {
     loop {
         // A pending hover click or tool change needs the clock: tick fast only while one is waiting.
         let msg = rx.recv_timeout(Duration::from_millis(if engine.wants_fast_tick() { 15 } else { 250 }));
-        let t = now_ms();
+        let t = mono_ms();
         let mut outs: Vec<Out> = vec![];
         let mut live_force = false;
         let mut frame_seen = false;
         match msg {
-            Ok(Msg::StylusAttached { node, abs, keys, props }) => {
+            Ok(Msg::StylusAttached { node, abs, keys, props, id }) => {
                 // New device instance (first start, resume, iptsd restart): fresh engine state, same config.
-                engine = Engine::new(engine.config().clone(), geometry(&abs), t);
+                geom = geometry(&abs);
+                engine = Engine::new(engine.config().clone(), geom, t);
                 if let Some((_, i)) = abs.iter().find(|(c, _)| *c == AbsoluteAxisCode::ABS_PRESSURE) {
                     engine.set_pressure_max(i.maximum());
                 }
@@ -410,12 +456,13 @@ fn main() {
                 );
                 live_force = true;
                 if grab {
-                    let src_id = Device::open(&node).ok().map(|d| d.input_id());
-                    clone = match build_clone(&abs, &keys, &props, src_id) {
+                    clone = match build_clone(&abs, &keys, &props, Some(id)) {
                         Ok(c) => Some(c),
                         Err(e) => {
-                            log(format!("cannot create {CLONE_NAME}: {e}"));
-                            None
+                            // The stylus is already grabbed, so staying up would mean a dead pen. Exit instead:
+                            // the grab ends with the process and the plain pen comes back; systemd retries.
+                            log(format!("cannot create {CLONE_NAME}: {e}; exiting so the pen is not left grabbed"));
+                            std::process::exit(1);
                         }
                     };
                     ctrl_down = false; // a new pointer device starts with nothing held
@@ -430,18 +477,17 @@ fn main() {
                 log(format!("stylus {node} attached{}", if grab { " and grabbed" } else { " (observe)" }));
                 status.stylus = DeviceStatus { node: Some(node), grabbed: grab && clone.is_some() };
                 status.mode = engine.mode().into();
-                status.mode_label = engine.config().mode(engine.mode()).label.clone().unwrap_or_default();
+                status.mode_label = engine.mode_label();
                 dirty = true;
             }
             Ok(Msg::StylusDetached) => {
                 log("stylus detached");
-                if ctrl_down {
-                    // never leave Ctrl held if the pen vanishes mid-zoom
-                    if let Some(p) = pointer.as_mut() {
-                        let _ = p.emit(&[InputEvent::new(EventType::KEY.0, KeyCode::KEY_LEFTCTRL.0, 0)]);
-                    }
-                    ctrl_down = false;
-                }
+                set_ctrl(&mut pointer, &mut ctrl_down, false); // never leave Ctrl held if the pen vanishes mid-zoom
+                // Forget the half-finished gesture and tell the feed the pen is gone.
+                engine = Engine::new(engine.config().clone(), geom, t);
+                status.mode = engine.mode().into();
+                status.mode_label = engine.mode_label();
+                live_force = true;
                 clone = None;
                 status.stylus = DeviceStatus::default();
                 dirty = true;
@@ -508,18 +554,18 @@ fn main() {
                 }
                 Out::Wheel { v, h, ctrl } => {
                     status.wheel_steps += 1;
-                    if let Some(p) = pointer.as_mut() {
-                        let key = EventType::KEY.0;
-                        // Ctrl is held for the WHOLE zoom drag and released at DragEnd. Pressing and releasing it
-                        // around each wheel step lost the modifier on most steps (measured 2026-12-14 in the
-                        // playground: 13 of 84 sampled zoom steps arrived with Ctrl, the rest panned).
-                        if ctrl != ctrl_down {
-                            let _ = p.emit(&[InputEvent::new(key, KeyCode::KEY_LEFTCTRL.0, ctrl as i32)]);
-                            ctrl_down = ctrl;
+                    // Ctrl is held for the WHOLE zoom drag and released at DragEnd. Pressing and releasing it
+                    // around each wheel step lost the modifier on most steps (measured 2026-12-14 in the Gym:
+                    // 13 of 84 sampled zoom steps arrived with Ctrl, the rest panned).
+                    set_ctrl(&mut pointer, &mut ctrl_down, ctrl);
+                    match pointer.as_mut() {
+                        Some(p) => {
+                            if let Err(e) = p.emit(&wheel.events(v, h)) {
+                                log(format!("wheel step not sent: {e}"));
+                            }
                         }
-                        let _ = p.emit(&wheel.events(v, h));
-                    } else {
-                        log(format!("would wheel v={v} h={h} ctrl={ctrl}"));
+                        None if !grab => log(format!("would wheel v={v} h={h} ctrl={ctrl}")),
+                        None => {}
                     }
                 }
                 Out::Chord(codes) => {
@@ -542,12 +588,8 @@ fn main() {
                     live_force = true;
                 }
                 Out::DragEnd => {
-                    if ctrl_down {
-                        if let Some(p) = pointer.as_mut() {
-                            let _ = p.emit(&[InputEvent::new(EventType::KEY.0, KeyCode::KEY_LEFTCTRL.0, 0)]);
-                        }
-                        ctrl_down = false;
-                    }
+                    set_ctrl(&mut pointer, &mut ctrl_down, false);
+                    wheel = Wheel { acc_v: 0, acc_h: 0 }; // a pan's leftover must not leak into the next zoom
                 }
                 Out::PointerTo { x, y } => {
                     if let Some(p) = pointer.as_mut() {
@@ -556,13 +598,14 @@ fn main() {
                         // exactly), and the kernel drops a frame identical to the previous one. The second frame
                         // is the real aim.
                         let a = EventType::ABSOLUTE.0;
-                        for (ax, ay) in [(x + 1, y), (x, y)] {
+                        let near = if x as f32 >= maxes.0 { x - 1 } else { x + 1 }; // stay on the grid at the right edge
+                        for (ax, ay) in [(near, y), (x, y)] {
                             let _ = p.emit(&[
                                 InputEvent::new(a, AbsoluteAxisCode::ABS_X.0, ax),
                                 InputEvent::new(a, AbsoluteAxisCode::ABS_Y.0, ay),
                             ]);
                         }
-                    } else {
+                    } else if !grab {
                         log(format!("would aim pointer at {x},{y}"));
                     }
                 }
@@ -578,11 +621,11 @@ fn main() {
 
         let pv = engine.pen();
         let keys = (pv.in_range, pv.touch, pv.side, pv.rubber);
-        if live_force || keys != last_keys || (frame_seen && last_live.elapsed() >= Duration::from_millis(16)) {
+        if live_force || new_client.swap(false, Ordering::Relaxed) || keys != last_keys || (frame_seen && last_live.elapsed() >= Duration::from_millis(16)) {
             last_keys = keys;
             last_live = Instant::now();
             let line = PenLive {
-                t_ms: t,
+                t_ms: now_ms(),
                 in_range: pv.in_range,
                 touching: pv.touch,
                 eraser: pv.rubber,

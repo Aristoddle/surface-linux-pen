@@ -167,6 +167,14 @@ impl std::fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
+impl Mode {
+    /// A full-switch ("hand tool") mode: the tip drags the page, so nothing the pen does in it is a click.
+    /// True whenever `tip_drag` is not "passthrough".
+    pub fn never_clicks(&self) -> bool {
+        self.tip_drag != DragAction::Passthrough
+    }
+}
+
 impl Config {
     pub fn parse(text: &str) -> Result<Config, ConfigError> {
         let cfg: Config = toml::from_str(text).map_err(|e| ConfigError::Toml(e.to_string()))?;

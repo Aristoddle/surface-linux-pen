@@ -1,6 +1,6 @@
 [Unit]
-Description=Facet pen service for %i (Surface stylus gestures: side-drag scroll, zoom mode, top-button triggers)
-Documentation=https://github.com/Aristoddle/facet
+Description=Facet pen service for %i (Surface Pen: Click/Nav modes, aimed scroll and zoom, button bindings)
+Documentation=https://github.com/Aristoddle/surface-linux-pen
 # The stylus comes from iptsd; facetd follows it by name and waits if it is absent.
 After=systemd-udevd.service
 

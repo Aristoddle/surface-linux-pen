@@ -19,7 +19,15 @@ trap cleanup EXIT
 sudo -n mkdir -p /run/udev/rules.d
 echo 'SUBSYSTEM=="input", ATTRS{name}=="Facet * (test)", ENV{LIBINPUT_IGNORE_DEVICE}="1"' | sudo -n tee "$rule" >/dev/null
 sudo -n udevadm control --reload
-sudo -n env FACET_NAME_SUFFIX=" (test)" "$bin" --status-dir "$work" --config "$work/none.toml" 2>"$work/facetd.log" &
+# The scenarios test the engine's generic pieces (ink passthrough, side-drag scroll, side-tap replay), so they
+# run on an explicit side-drag-scrolls config, not on whatever the shipped default mapping is today.
+cat > "$work/test.toml" <<'TOML'
+version = 1
+default_mode = "ink"
+[modes.ink]
+side_drag = "scroll"
+TOML
+sudo -n env FACET_NAME_SUFFIX=" (test)" "$bin" --status-dir "$work" --config "$work/test.toml" 2>"$work/facetd.log" &
 for _ in $(seq 50); do grep -q 'stylus .* grabbed' "$work/facetd.log" 2>/dev/null && break; sleep 0.1; done
 sleep 0.5
 for n in "Facet Stylus (test)" "Facet Pointer (test)"; do

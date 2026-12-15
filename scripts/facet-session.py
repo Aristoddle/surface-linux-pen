@@ -50,17 +50,23 @@ def handle(line, last_seq):
 
 
 def main():
+    up, wait = None, 2
     while True:
         try:
-            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s.connect(SOCK)
-            last = None
-            for line in s.makefile():
-                if line.strip():
-                    last = handle(line, last)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.connect(SOCK)
+                if up is not True:
+                    print("facet-session: connected to the pen service", flush=True)
+                up, wait, last = True, 2, None
+                for line in s.makefile():
+                    if line.strip():
+                        last = handle(line, last)
         except (OSError, ValueError) as e:
-            print(f"facet-session: feed unavailable ({e}); retrying", flush=True)
-        time.sleep(2)
+            if up is not False:                 # say it once, not every retry
+                print(f"facet-session: pen service feed unavailable ({e}); waiting for it", flush=True)
+            up = False
+        time.sleep(wait)
+        wait = min(wait * 2, 30)
 
 
 if __name__ == "__main__":

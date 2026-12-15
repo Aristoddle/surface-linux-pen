@@ -1,9 +1,10 @@
 #!/usr/bin/python3 -I
 """Facet Gym: a canvas to try the pen on, with a live pen diagram and a checklist that ticks itself.
 
-Left: an infinite canvas. Ink follows pressure, the eraser end erases, side-button drag pans it (the canvas moves
-exactly with the pen), and Zoom mode zooms it around the pen. Right: the pen, lit up from facetd's live feed
-(/run/facet/live.sock), plus ten things to try. `--selftest OUT.png` renders both panes with sample data and exits.
+Left: an infinite canvas. In Click the pen inks with pressure and the eraser end erases. In Nav the tip pans it
+(the canvas moves exactly with the pen) and side + swipe, or the eraser end, zooms around the pen. Right: the pen,
+lit up from facetd's live feed (/run/facet/live.sock), plus a checklist of things to try. Every run logs both what
+facetd reported and what this window received. `--selftest OUT.png` renders both panes with sample data and exits.
 """
 import json, math, os, socket, sys, threading, time
 
@@ -42,14 +43,24 @@ CHECKS = [
 ]
 
 LOG_DIR = os.path.expanduser("~/.local/state/facet")
-os.makedirs(LOG_DIR, exist_ok=True)
-LOG = open(os.path.join(LOG_DIR, time.strftime("gym-%Y%m%d-%H%M%S.jsonl")), "w", buffering=1)
+LOG = None            # opened when the window is built, so --selftest and a second launch leave no empty file
+KEEP_LOGS = 40
+
+
+def open_log():
+    global LOG
+    os.makedirs(LOG_DIR, exist_ok=True)
+    old = sorted(f for f in os.listdir(LOG_DIR) if f.endswith(".jsonl"))
+    for f in old[:-KEEP_LOGS]:
+        os.remove(os.path.join(LOG_DIR, f))
+    LOG = open(os.path.join(LOG_DIR, time.strftime("gym-%Y%m%d-%H%M%S.jsonl")), "w", buffering=1)
 
 
 def log(kind, **kw):
     """One timeline for what the pen service reported (live) and what this window received (gtk)."""
     kw.update(t_ms=int(time.time() * 1000), k=kind)
-    LOG.write(json.dumps(kw) + "\n")
+    if LOG:
+        LOG.write(json.dumps(kw) + "\n")
 
 
 class S:
@@ -59,7 +70,7 @@ class S:
     zoom = 1.0
     ptr = (0.0, 0.0)
     live = {"in_range": False, "touching": False, "eraser": False, "side": False, "pressure": 0.0, "x": 0.5, "y": 0.5,
-            "mode": "ink", "last_top": None, "top_seq": 0}
+            "mode": "", "last_top": None, "top_seq": 0}
     service = False
     done = set()
     scrolls = 0
@@ -67,6 +78,8 @@ class S:
     side_touch = None         # (t0, scrolls at start)
     canvas = None
     panel = None
+    erase_moves = 0
+    panned_this_contact = False
 
 
 def tick(key):
@@ -272,7 +285,7 @@ def world(x, y):
 
 def erase_at(x, y):
     wx, wy = world(x, y)
-    S.erase_moves = getattr(S, "erase_moves", 0) + 1
+    S.erase_moves = S.erase_moves + 1
     r2 = (20 / S.zoom) ** 2
     before = len(S.strokes)
     S.strokes = [s for s in S.strokes if not any((px - wx) ** 2 + (py - wy) ** 2 < r2 for px, py, _ in s["pts"])]
@@ -313,7 +326,7 @@ def on_live(msg):
         S.panned_this_contact = False
     if any(msg.get(k) != prev.get(k) for k in ("in_range", "touching", "eraser", "side", "mode", "top_seq", "top_connected")):
         log("live", **{k: msg.get(k) for k in ("in_range", "touching", "eraser", "side", "mode", "last_top", "top_seq", "top_connected", "pressure", "x", "y")}, src_t_ms=msg.get("t_ms"))
-    if msg.get("mode") != prev.get("mode"):
+    if prev.get("mode") and msg.get("mode") != prev.get("mode"):   # not on the first line after connecting
         if msg.get("mode") == "nav":
             tick("to_nav")
         elif prev.get("mode") == "nav":
@@ -324,13 +337,12 @@ def on_live(msg):
     if msg["top_seq"] != prev.get("top_seq", 0) and msg.get("last_top"):
         g = msg["last_top"]
         S.top_pulse = (time.time(), {"top_single": "click", "top_double": "double-click", "top_hold": "hold"}.get(g, g))
-        pass
     both, was = msg["side"] and msg["touching"], prev.get("side") and prev.get("touching")
     if both and not was:
         S.side_touch = (time.time(), S.scrolls)
     elif was and not msg["touching"] and S.side_touch:
         t0, n0 = S.side_touch
-        if S.scrolls == n0 and time.time() - t0 < 0.8:
+        if S.scrolls == n0 and time.time() - t0 < 0.8 and msg.get("mode") == "click":   # Nav swallows the tap
             tick("side_tap")
         S.side_touch = None
     for a in (S.canvas, S.panel):
@@ -350,10 +362,16 @@ def live_loop():
         except (OSError, ValueError):
             pass
         S.service = False
+        S.live = dict(S.live, in_range=False, touching=False, mode="")
         time.sleep(2)
 
 
 def build(app):
+    # GApplication is single-instance: a second launch (e.g. another top double-click) re-activates this one.
+    if app.get_active_window():
+        app.get_active_window().present()
+        return
+    open_log()
     css = Gtk.CssProvider()
     css.load_from_data(f"""
         window {{ background: {CANVAS}; }}
@@ -411,7 +429,7 @@ def build(app):
         S.canvas.queue_draw()
 
     def s_up(g, x, y):
-        log("gtk_up", tool="eraser" if tool_is_eraser(g) else "pen", erase_moves=getattr(S, "erase_moves", 0))
+        log("gtk_up", tool="eraser" if tool_is_eraser(g) else "pen", erase_moves=S.erase_moves)
         S.erase_moves = 0
         stroke_end()
         S.canvas.queue_draw()
@@ -458,8 +476,7 @@ def build(app):
 
     def on_scroll(ctrl, dx, dy):
         S.scrolls += 1
-        if True:
-            log("gtk_scroll", dx=round(dx, 2), dy=round(dy, 2), ctrl=bool(ctrl.get_current_event_state() & Gdk.ModifierType.CONTROL_MASK), mode=S.live.get("mode"))
+        log("gtk_scroll", dx=round(dx, 2), dy=round(dy, 2), ctrl=bool(ctrl.get_current_event_state() & Gdk.ModifierType.CONTROL_MASK), mode=S.live.get("mode"))
         if ctrl.get_current_event_state() & Gdk.ModifierType.CONTROL_MASK:
             f = math.exp(-dy * 0.18)
             nz = max(0.15, min(8.0, S.zoom * f))
@@ -470,7 +487,7 @@ def build(app):
             S.zoom = nz
             if S.live.get("mode") == "nav" and S.live.get("touching"):
                 tick("eraser_zoom" if S.live.get("eraser") else "zoom")
-                if getattr(S, "panned_this_contact", False) and not S.live.get("eraser"):
+                if S.panned_this_contact and not S.live.get("eraser"):
                     tick("mid")
         else:
             S.off[0] -= dx * PX_PER_DETENT

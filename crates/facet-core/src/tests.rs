@@ -517,3 +517,31 @@ fn key_names_parse_and_bad_ones_are_rejected_with_the_offending_part() {
     let bad = BINDINGS.replace("\"Print\"", "\"Prnt\"");
     assert!(matches!(Config::parse(&bad), Err(ConfigError::BadKeys { part, .. }) if part == "Prnt"));
 }
+
+#[test]
+fn releasing_side_mid_zoom_ends_the_zoom_at_once_so_ctrl_is_not_left_held() {
+    let mut e = Engine::new(Config::default(), G, 0);
+    e.on_top(Top::Hold, 0); // no-op in click; keeps the clock moving
+    hover(&mut e, 4800, 3000);
+    side_click(&mut e, 1000);
+    side_click(&mut e, 1250);
+    assert_eq!(e.mode(), "nav");
+    let mut t = 3000;
+    let mut feed = |e: &mut Engine, evs: &[(u16, u16, i32)]| {
+        t += 10;
+        let mut out = vec![];
+        for (k, c, v) in evs.iter().chain(&[(0u16, 0u16, 0i32)]) {
+            out.extend(e.on_stylus(Raw::new(*k, *c, *v), t));
+        }
+        out
+    };
+    feed(&mut e, &[(1, 331, 1)]);
+    feed(&mut e, &[(1, 330, 1), (3, 24, 1500)]);
+    let mut zoomed = false;
+    for i in 1..=12 {
+        zoomed |= feed(&mut e, &[(3, 1, 3000 - i * 38)]).iter().any(|o| matches!(o, Out::Wheel { ctrl: true, .. }));
+    }
+    assert!(zoomed, "side held from touch-down zooms");
+    let out = feed(&mut e, &[(1, 331, 0)]);
+    assert!(out.contains(&Out::DragEnd), "side released with the pen still: Ctrl goes up now, got {out:?}");
+}

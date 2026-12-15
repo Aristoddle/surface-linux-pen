@@ -250,6 +250,11 @@ impl Engine {
         vec![]
     }
 
+    /// Display name of the current mode (its `label`, or the mode name when it has none).
+    pub fn mode_label(&self) -> String {
+        self.label(&self.mode)
+    }
+
     fn label(&self, mode: &str) -> String {
         self.cfg.mode(mode).label.clone().unwrap_or_else(|| mode.to_string())
     }
@@ -305,7 +310,7 @@ impl Engine {
         if let Some(t1) = self.pending_click {
             if now_ms.saturating_sub(t1) > SIDE_DOUBLE_GAP_MS {
                 self.pending_click = None;
-                let full = self.cfg.mode(&self.mode).tip_drag != DragAction::Passthrough;
+                let full = self.cfg.mode(&self.mode).never_clicks();
                 if self.tool.is_some() && !full {
                     out.extend(click());
                 }
@@ -423,12 +428,16 @@ impl Engine {
         let touch_began = self.pen.touch && !before_touch;
         let mut out = self.settle_tool(now, touch_began);
         if self.tool.is_none() {
+            // The pen left range mid-drag (no tip-up seen): the drag is over, and Ctrl must not stay held.
+            if self.drag.take().is_some_and(|d| d.active) {
+                out.push(Out::DragEnd);
+            }
             return out;
         }
         let rubber = self.tool == Some(Tool::Rubber);
         let mode = self.cfg.mode(&self.mode);
         let action = mode.side_drag;
-        let full_switch = mode.tip_drag != DragAction::Passthrough;
+        let full_switch = mode.never_clicks();
         let tip_action = mode.tip_drag;
         let hold_side = (action != DragAction::Passthrough || mode.side_double.is_some() || full_switch) && !rubber;
 
@@ -440,6 +449,9 @@ impl Engine {
                 if full_switch && !d.eraser {
                     let want = if self.pen.side { action } else { tip_action };
                     if want != DragAction::Passthrough && want != d.action {
+                        if d.active {
+                            out.push(Out::DragEnd); // zoom -> pan: let go of Ctrl now, not at the next step
+                        }
                         d.action = want;
                         d.last = (self.pen.x, self.pen.y);
                         d.rem_v = 0.0;
@@ -568,7 +580,7 @@ impl Engine {
     fn hover_release(&mut self, now: u64) -> Vec<Out> {
         let bound = self.cfg.mode(&self.mode).side_double.clone();
         // Full-switch mode: the pen never clicks. Its side clicks only count toward a double-click.
-        let full = self.cfg.mode(&self.mode).tip_drag != DragAction::Passthrough;
+        let full = self.cfg.mode(&self.mode).never_clicks();
         let one = |on: bool| if on { click() } else { vec![] };
         let quick = now.saturating_sub(self.side_press_ms) <= SIDE_CLICK_MAX_MS;
         if !quick || bound.is_none() {

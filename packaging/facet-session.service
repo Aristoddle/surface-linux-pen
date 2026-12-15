@@ -1,6 +1,6 @@
 [Unit]
-Description=Facet session agent (opens the pen panel on pen gestures)
-Documentation=https://github.com/Aristoddle/facet
+Description=Facet session agent (runs pen-button bindings that open windows or start programs)
+Documentation=https://github.com/Aristoddle/surface-linux-pen
 PartOf=graphical-session.target
 After=graphical-session.target
 
