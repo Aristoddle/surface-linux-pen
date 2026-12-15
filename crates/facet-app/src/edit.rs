@@ -34,6 +34,18 @@ impl Gesture {
             Gesture::Hold => "Hold",
         }
     }
+    /// One word, for tight labels.
+    pub fn short(self) -> &'static str {
+        match self {
+            Gesture::Single => "Single",
+            Gesture::Double => "Double",
+            Gesture::Hold => "Hold",
+        }
+    }
+    /// The gesture a `facet.toml` / `status.json` key names.
+    pub fn from_key(key: &str) -> Option<Gesture> {
+        GESTURES.into_iter().find(|g| g.key() == key)
+    }
     fn slot(self, m: &Mode) -> &Option<Trigger> {
         match self {
             Gesture::Single => &m.top_single,
@@ -387,6 +399,15 @@ mod tests {
         let name = m.add_mode();
         Gesture::Single.set_goto(m.draft.modes.get_mut(&name).unwrap(), Some(&name));
         assert_eq!(m.delete_mode(&name), Ok(()));
+    }
+
+    #[test]
+    fn gesture_keys_round_trip() {
+        for g in GESTURES {
+            assert_eq!(Gesture::from_key(g.key()), Some(g));
+        }
+        assert_eq!(Gesture::from_key("top_triple"), None);
+        assert_eq!(GESTURES.map(Gesture::short), ["Single", "Double", "Hold"]);
     }
 
     #[test]
