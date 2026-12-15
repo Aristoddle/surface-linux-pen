@@ -1,0 +1,11 @@
+// Facet: let a user start/stop/restart their own pen service (facetd@<user>.service) without a password,
+// so the settings app's on/off switch works. Install to /etc/polkit-1/rules.d/49-facet.rules.
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        action.lookup("unit") == "facetd@" + subject.user + ".service") {
+        var verb = action.lookup("verb");
+        if (verb == "start" || verb == "stop" || verb == "restart") {
+            return polkit.Result.YES;
+        }
+    }
+});

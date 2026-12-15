@@ -39,6 +39,9 @@ directly (Joe: host-local tweaks are drift).
 
 ## The gesture state machine
 
+> Superseded 2026-12-14 by the mapping Joe converged on in use: **`docs/PEN.md` is the current behaviour and the reasons for it.** The text below is the original proposal, kept for history.
+
+
 Inputs: `side_down/up`, `top_click`, `top_double`, `top_hold`, `tip_down/up`, `eraser_in/out`, `hover_in/out`,
 `motion(dx,dy)`, `timeout`. A mode is a named state; each transition is `(mode, input[, guard]) -> (mode', actions)`.
 Actions: `scroll`, `zoom` (Ctrl+wheel), `pan`, `precision` (scaled motion), `key "<combo>"`, `click left|middle|right`,

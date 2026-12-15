@@ -1,0 +1,18 @@
+# Surface Pen as measured on a Surface Laptop 1 (2026-12-14): pressure, one side button, eraser end, no tilt.
+
+[0x1b96:0x1]
+Name=Surface Pen
+Group=facet-surface-pen
+PairedStylusIds=0x1b96:0x2;
+Buttons=1
+Axes=Pressure;
+Type=General
+
+[0x1b96:0x2]
+Name=Surface Pen Eraser
+Group=facet-surface-pen
+PairedStylusIds=0x1b96:0x1;
+EraserType=Invert
+Buttons=1
+Axes=Pressure;
+Type=General
