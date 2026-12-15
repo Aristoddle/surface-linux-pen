@@ -31,13 +31,13 @@ CHECKS = [
     ("hover", "Hover the pen over the screen"),
     ("light", "Draw a light line"),
     ("hard", "Draw a line pressing hard"),
-    ("eraser", "Flip the pen: drag the eraser up or right to zoom in"),
+    ("erase", "Flip the pen and erase a line"),
     ("side_tap", "Hold the side button and tap (right click)"),
     ("side_double", "Hovering, double-click the side button: Scroll mode"),
     ("scroll", "In Scroll mode, hold side and drag: the canvas follows"),
-    ("draw", "Double-click side again: Draw mode, the eraser erases"),
-    ("erase", "In Draw mode, flip the pen and erase a line"),
-    ("top_double", "Top button, if its Bluetooth is awake: double-click"),
+    ("top_double", "Double-click the top button: Zoom mode"),
+    ("zoom", "In Zoom: hold side and drag, or drag the eraser"),
+    ("top_hold", "Hold the top button: back to Click"),
 ]
 
 LOG_DIR = os.path.expanduser("~/.local/state/facet")
@@ -144,7 +144,7 @@ def draw_canvas(_area, cr, w, h):
     if not S.strokes and not S.cur:
         text(cr, "Draw here", w / 2, h / 2 - 34, 54, TEXT, bold=True, alpha=0.9, align="center")
         text(cr, "Double-click the side button (pen hovering) to switch Click and Scroll.", w / 2, h / 2 + 22, 27, TEXT2, align="center")
-        text(cr, "Flip the pen: drag the eraser up or right to zoom in, down or left to zoom out.", w / 2, h / 2 + 62, 27, TEXT2, align="center")
+        text(cr, "Top double-click is Zoom: hold side and drag, or drag the eraser end.", w / 2, h / 2 + 62, 27, TEXT2, align="center")
     # mode + zoom readout
     mode = S.live.get("mode", "")
     zoommode = mode in ("zoom", "scroll")
@@ -176,6 +176,9 @@ def draw_panel(_area, cr, w, h):
     cr.arc(48, 100, 7, 0, 2 * math.pi)
     cr.fill()
     text(cr, state, 68, 109, 25, TEXT)
+    if S.service:
+        up = L.get("top_connected")
+        text(cr, "Top button: connected" if up else "Top button: asleep (click it once to wake)", 68, 140, 19, TEXT2 if up else AMBER)
 
     # --- the pen, tip on the left
     py, x0, x1 = 235, 70, w - 60
@@ -287,13 +290,15 @@ def stroke_add(x, y, p):
         wx, wy = world(x, y)
         S.cur["pts"].append((wx, wy, p))
         S.cur["maxp"] = max(S.cur["maxp"], p)
-        if p > 0.55:
+        if p > 0.8:
             tick("hard")
 
 
 def stroke_end():
     if S.cur:
-        if len(S.cur["pts"]) > 4 and S.cur["maxp"] < 0.33:
+        # Light = the typical pressure of the stroke stays in the bottom third (the landing spike does not count).
+        ps = sorted(q for _, _, q in S.cur["pts"])
+        if len(ps) > 8 and ps[len(ps) // 2] < 0.33:
             tick("light")
         log("gtk_stroke_end", n=len(S.cur["pts"]), maxp=round(S.cur["maxp"], 3), live_eraser=S.live.get("eraser"))
         S.strokes.append(S.cur)
@@ -303,20 +308,21 @@ def stroke_end():
 def on_live(msg):
     prev = S.live
     S.live = msg
-    if any(msg.get(k) != prev.get(k) for k in ("in_range", "touching", "eraser", "side", "mode", "top_seq")):
-        log("live", **{k: msg.get(k) for k in ("in_range", "touching", "eraser", "side", "mode", "last_top", "top_seq", "pressure", "x", "y")}, src_t_ms=msg.get("t_ms"))
+    if any(msg.get(k) != prev.get(k) for k in ("in_range", "touching", "eraser", "side", "mode", "top_seq", "top_connected")):
+        log("live", **{k: msg.get(k) for k in ("in_range", "touching", "eraser", "side", "mode", "last_top", "top_seq", "top_connected", "pressure", "x", "y")}, src_t_ms=msg.get("t_ms"))
     if msg.get("mode") != prev.get("mode"):
         if msg.get("mode") == "scroll":
             tick("side_double")
-        if msg.get("mode") == "draw":
-            tick("draw")
+
     if msg["in_range"]:
         tick("hover")
     if msg["top_seq"] != prev.get("top_seq", 0) and msg.get("last_top"):
         g = msg["last_top"]
         S.top_pulse = (time.time(), {"top_single": "click", "top_double": "double-click", "top_hold": "hold"}.get(g, g))
-        if g == "top_double":
+        if g == "top_double" and msg["mode"] == "zoom":
             tick("top_double")
+        elif g == "top_hold" and prev.get("mode") == "zoom" and msg["mode"] != "zoom":
+            tick("top_hold")
     both, was = msg["side"] and msg["touching"], prev.get("side") and prev.get("touching")
     if both and not was:
         S.side_touch = (time.time(), S.scrolls)
@@ -460,8 +466,8 @@ def build(app):
             S.off[0] = px - (px - S.off[0]) * f
             S.off[1] = py - (py - S.off[1]) * f
             S.zoom = nz
-            if S.live.get("eraser") and S.live.get("touching"):
-                tick("eraser")
+            if S.live.get("mode") == "zoom":
+                tick("zoom")
         else:
             S.off[0] -= dx * PX_PER_DETENT
             S.off[1] -= dy * PX_PER_DETENT

@@ -386,6 +386,9 @@ fn main() {
             Ok(Msg::StylusAttached { node, abs, keys, props }) => {
                 // New device instance (first start, resume, iptsd restart): fresh engine state, same config.
                 engine = Engine::new(engine.config().clone(), geometry(&abs), t);
+                if let Some((_, i)) = abs.iter().find(|(c, _)| *c == AbsoluteAxisCode::ABS_PRESSURE) {
+                    engine.set_pressure_max(i.maximum());
+                }
                 let max_of = |code: AbsoluteAxisCode, d: f32| {
                     abs.iter().find(|(c, _)| *c == code).map(|(_, i)| i.maximum() as f32).filter(|m| *m > 0.0).unwrap_or(d)
                 };
@@ -543,6 +546,7 @@ fn main() {
                 mode: engine.mode().to_string(),
                 last_top: status.last_top.clone(),
                 top_seq,
+                top_connected: status.top_button.node.is_some(),
             }
             .to_line();
             if let Ok(mut c) = clients.lock() {

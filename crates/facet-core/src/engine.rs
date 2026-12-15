@@ -168,6 +168,7 @@ pub struct Engine {
     tool: Option<Tool>,
     /// A raw tool state that differs from `tool`, and since when.
     tool_pending: Option<(Option<Tool>, u64)>,
+    pressure_max: i32,
 }
 
 fn click() -> Vec<Out> {
@@ -193,6 +194,14 @@ impl Engine {
             pending_click: None,
             tool: None,
             tool_pending: None,
+            pressure_max: 4096,
+        }
+    }
+
+    /// The stylus's ABS_PRESSURE maximum, for the tip-feel curve.
+    pub fn set_pressure_max(&mut self, max: i32) {
+        if max > 0 {
+            self.pressure_max = max;
         }
     }
 
@@ -209,7 +218,7 @@ impl Engine {
         PenView {
             x: p.x,
             y: p.y,
-            pressure: if p.touch { p.pressure } else { 0 },
+            pressure: if p.touch { self.cfg.tuning.map_pressure(p.pressure, self.pressure_max) } else { 0 },
             in_range: self.tool.is_some(),
             touch: p.touch && self.tool.is_some(),
             side: p.side,
@@ -482,6 +491,10 @@ impl Engine {
                     }
                 }
             }
+            if e.kind == EV_ABS && e.code == ABS_PRESSURE {
+                pass.push(Raw::new(EV_ABS, ABS_PRESSURE, self.cfg.tuning.map_pressure(e.value, self.pressure_max)));
+                continue;
+            }
             pass.push(e);
         }
         if !pass.is_empty() {
@@ -562,7 +575,7 @@ impl Engine {
         let mut down = vec![Raw::new(EV_ABS, ABS_X, x), Raw::new(EV_ABS, ABS_Y, y), Raw::new(EV_KEY, BTN_STYLUS, 1)];
         down.push(Raw::new(EV_KEY, BTN_TOUCH, 1));
         if let Some(p) = pressure {
-            down.push(Raw::new(EV_ABS, ABS_PRESSURE, p.max(1)));
+            down.push(Raw::new(EV_ABS, ABS_PRESSURE, self.cfg.tuning.map_pressure(p.max(1), self.pressure_max)));
         }
         down.push(Raw::syn());
         let mut up = vec![Raw::new(EV_KEY, BTN_TOUCH, 0)];

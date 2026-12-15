@@ -28,7 +28,6 @@ for i in range(8):                      # tool flicker, 45 ms apart, as measured
     f(0.045, (1, 320, i % 2), (1, 321, 1 - i % 2))
 f(0.3, (1, 321, 0), (1, 320, 1))
 dbl(); time.sleep(0.8)
-dbl(); time.sleep(0.8)
 f(0.1, (1, 320, 0))
 '''
 
@@ -50,5 +49,5 @@ modes = [l["mode"] for l in lines]
 seq = [m for i, m in enumerate(modes) if i == 0 or m != modes[i - 1]]
 eraser_seen = any(l["eraser"] for l in lines)
 print("mode sequence:", seq, "| lines:", len(lines), "| eraser reported during flicker:", eraser_seen)
-ok = seq == ["click", "scroll", "draw", "click"] and not eraser_seen
+ok = seq == ["click", "scroll", "click"] and not eraser_seen
 sys.exit(0 if ok else 1)

@@ -71,11 +71,38 @@ pub struct Tuning {
     pub drag_threshold_mm: f64,
     /// true: content follows the pen (touchscreen feel). false: wheel direction (pen down = scroll down).
     pub natural_scroll: bool,
+    /// Tip feel. The raw pressure the lightest contact reports, as a fraction of the device range; it becomes 0.
+    /// Measured on Joe's pen 2026-12-14: no contact ever reports below about 0.16.
+    pub pressure_floor: f64,
+    /// The raw pressure that counts as full pressure (a firm press reached about 0.82); it becomes 1.
+    pub pressure_ceiling: f64,
+    /// Curve between floor and ceiling: 1.0 linear, below 1 softer (more ink for less force), above 1 firmer.
+    pub pressure_gamma: f64,
 }
 
 impl Default for Tuning {
     fn default() -> Self {
-        Tuning { scroll_mm_per_detent: 4.0, zoom_mm_per_detent: 8.0, drag_threshold_mm: 1.5, natural_scroll: true }
+        Tuning {
+            scroll_mm_per_detent: 4.0,
+            zoom_mm_per_detent: 8.0,
+            drag_threshold_mm: 1.5,
+            natural_scroll: true,
+            pressure_floor: 0.16,
+            pressure_ceiling: 0.80,
+            pressure_gamma: 1.0,
+        }
+    }
+}
+
+impl Tuning {
+    /// Raw device pressure (0..=max) to the pressure apps see (1..=max while touching).
+    pub fn map_pressure(&self, raw: i32, max: i32) -> i32 {
+        if raw <= 0 || max <= 0 {
+            return raw;
+        }
+        let span = (self.pressure_ceiling - self.pressure_floor).max(0.01);
+        let f = ((raw as f64 / max as f64 - self.pressure_floor) / span).clamp(0.0, 1.0);
+        ((f.powf(self.pressure_gamma) * max as f64).round() as i32).clamp(1, max)
     }
 }
 
@@ -153,6 +180,12 @@ impl Config {
         if !(t.drag_threshold_mm >= 0.0) {
             return Err(ConfigError::BadTuning("drag_threshold_mm must be >= 0"));
         }
+        if !(t.pressure_floor >= 0.0 && t.pressure_ceiling <= 1.0 && t.pressure_ceiling - t.pressure_floor >= 0.05) {
+            return Err(ConfigError::BadTuning("pressure_floor and pressure_ceiling must be 0..1 and at least 0.05 apart"));
+        }
+        if !(t.pressure_gamma >= 0.2 && t.pressure_gamma <= 5.0) {
+            return Err(ConfigError::BadTuning("pressure_gamma must be between 0.2 and 5"));
+        }
         Ok(())
     }
 
@@ -178,29 +211,26 @@ scroll_mm_per_detent = 4.0
 zoom_mm_per_detent = 8.0
 drag_threshold_mm = 1.5
 natural_scroll = true
+pressure_floor = 0.16              # lightest contact this pen reports (fraction of the range) -> 0
+pressure_ceiling = 0.80            # a firm press -> full pressure
+pressure_gamma = 1.0               # <1 softer tip, >1 firmer
 
 [modes.click]
 label = "Click"
 side_drag = "passthrough"          # side button = right click, as the pen does by itself
-eraser_drag = "zoom"               # eraser end on the screen: drag up/right = zoom in, down/left = zoom out
 side_double = { goto = "scroll" }  # double-click the side button (pen hovering) to switch to Scroll
 top_double = { goto = "zoom" }
 
 [modes.scroll]
 label = "Scroll"
 side_drag = "scroll"               # hold side + drag on the screen = scroll; side + tap is still a right click
-eraser_drag = "zoom"
-side_double = { goto = "draw" }    # side double-click cycles Click -> Scroll -> Draw -> Click
-top_double = { goto = "zoom" }
-
-[modes.draw]
-label = "Draw"
-side_drag = "passthrough"          # for drawing apps: the eraser erases, nothing is remapped
 side_double = { goto = "click" }
+top_double = { goto = "zoom" }
 
 [modes.zoom]
 label = "Zoom"
 side_drag = "zoom"                 # hold side + drag up/down = zoom in/out
+eraser_drag = "zoom"               # or flip the pen: drag the eraser up/right = in, down/left = out
 side_double = { goto = "click" }
 top_double = { goto = "click" }
 timeout_s = 30                     # back to Click after 30 s idle

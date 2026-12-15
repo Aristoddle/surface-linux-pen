@@ -57,8 +57,8 @@ fn default_config_is_joes_mapping() {
     assert_eq!(c.modes["click"].side_drag, DragAction::Passthrough);
     assert_eq!(c.modes["click"].side_double, Some(Trigger { goto: Some("scroll".into()) }));
     assert_eq!(c.modes["scroll"].side_drag, DragAction::Scroll);
-    assert_eq!(c.modes["click"].eraser_drag, DragAction::Zoom);
-    assert_eq!(c.modes["draw"].eraser_drag, DragAction::Passthrough);
+    assert_eq!(c.modes["click"].eraser_drag, DragAction::Passthrough);
+    assert_eq!(c.modes["zoom"].eraser_drag, DragAction::Zoom);
     assert_eq!(c.modes["zoom"].side_drag, DragAction::Zoom);
     assert_eq!(c.modes["zoom"].timeout_s, Some(30));
     // round-trips through TOML unchanged (the app writes what facetd reads)
@@ -249,9 +249,6 @@ fn side_double_click_in_hover_cycles_click_scroll_draw_and_clicks_nothing() {
     assert!(stylus_keys(&out).iter().all(|(c, _)| *c != BTN_STYLUS), "the two clicks are swallowed, no context menu");
     let mut back = side_click(&mut e, 5000);
     back.extend(side_click(&mut e, 5250));
-    assert_eq!(e.mode(), "draw");
-    back.extend(side_click(&mut e, 7000));
-    back.extend(side_click(&mut e, 7250));
     assert_eq!(e.mode(), "click");
     assert!(stylus_keys(&back).iter().all(|(c, _)| *c != BTN_STYLUS));
 }
@@ -296,6 +293,8 @@ fn slow_side_presses_are_two_clicks_not_a_double() {
 #[test]
 fn eraser_drag_zooms_on_both_axes_and_never_erases() {
     let mut e = Engine::new(Config::default(), G, 0);
+    e.on_top(Top::Double, 0);
+    assert_eq!(e.mode(), "zoom");
     let mut all = frame(&mut e, &[(EV_KEY, BTN_TOOL_RUBBER, 1), (EV_ABS, ABS_X, 4000), (EV_ABS, ABS_Y, 4000)], 0);
     all.extend(frame(&mut e, &[(EV_KEY, BTN_TOUCH, 1), (EV_ABS, ABS_PRESSURE, 900)], 10));
     let up = frame(&mut e, &[(EV_ABS, ABS_Y, 4000 - (16.0 * G.y_units_per_mm) as i32)], 30);
@@ -314,18 +313,34 @@ fn eraser_drag_zooms_on_both_axes_and_never_erases() {
 }
 
 #[test]
-fn draw_mode_leaves_the_eraser_alone() {
+fn outside_zoom_mode_the_eraser_erases() {
     let mut e = Engine::new(Config::default(), G, 0);
-    hover(&mut e, 100, 100);
-    for t in [1000, 2000] {
-        side_click(&mut e, t);
-        side_click(&mut e, t + 250);
-    }
-    assert_eq!(e.mode(), "draw");
-    frame(&mut e, &[(EV_KEY, BTN_TOOL_PEN, 0), (EV_KEY, BTN_TOOL_RUBBER, 1)], 3000);
-    e.tick(3100);
+    frame(&mut e, &[(EV_KEY, BTN_TOOL_RUBBER, 1), (EV_ABS, ABS_X, 100), (EV_ABS, ABS_Y, 100)], 0);
     let down = frame(&mut e, &[(EV_KEY, BTN_TOUCH, 1)], 3200);
     assert!(stylus_keys(&down).contains(&(BTN_TOUCH, 1)));
     let mv = frame(&mut e, &[(EV_ABS, ABS_Y, 900)], 3250);
     assert_eq!(wheel_sum(&mv), (0, 0, false));
+}
+
+// ---- tip feel (measured: lightest contact 0.16 of range, firm press 0.82)
+
+#[test]
+fn pressure_curve_stretches_the_usable_range_to_the_full_range() {
+    let t = Config::default().tuning;
+    assert_eq!(t.map_pressure(656, 4096), 1, "the lightest real contact is the bottom of the range, never zero");
+    assert_eq!(t.map_pressure(3277, 4096), 4096, "0.80 of raw is full pressure");
+    let mid = t.map_pressure(1966, 4096);
+    assert!((2040..=2056).contains(&mid), "halfway between floor and ceiling is half pressure, got {mid}");
+    let mut e = Engine::new(Config::default(), G, 0);
+    hover(&mut e, 100, 100);
+    let out = frame(&mut e, &[(EV_KEY, BTN_TOUCH, 1), (EV_ABS, ABS_PRESSURE, 1966)], 10);
+    let seen: Vec<i32> = out
+        .iter()
+        .flat_map(|o| match o {
+            Out::Stylus(f) => f.iter().filter(|r| r.kind == EV_ABS && r.code == ABS_PRESSURE).map(|r| r.value).collect(),
+            _ => vec![],
+        })
+        .collect();
+    assert_eq!(seen, vec![mid]);
+    assert_eq!(e.pen().pressure, mid);
 }
