@@ -22,22 +22,47 @@ pub struct Output {
     pub stderr: String,
 }
 
-/// Runs one command to completion. Err: the command could not be started at all (text for the user).
+/// `is-active` answers at once; longer means systemd is stuck.
+pub const POLL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Start, stop and restart may wait for the unit, or for a polkit dialog to be answered.
+pub const VERB_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Runs one command to completion, or gives up at `timeout`.
+/// Err: the command could not be started, or did not finish in time (text for the user).
 pub trait Runner: Send {
-    fn run(&self, program: &str, args: &[String]) -> Result<Output, String>;
+    fn run(&self, program: &str, args: &[String], timeout: Duration) -> Result<Output, String>;
 }
 
-/// The real thing. Never constructed in tests or screenshot runs.
+/// The real thing. Never used for systemctl in tests or screenshot runs.
 pub struct OsRunner;
 
 impl Runner for OsRunner {
-    fn run(&self, program: &str, args: &[String]) -> Result<Output, String> {
-        let out = std::process::Command::new(program)
+    fn run(&self, program: &str, args: &[String], timeout: Duration) -> Result<Output, String> {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new(program)
             .args(args)
             // No terminal prompt can ever wait on us.
-            .stdin(std::process::Stdio::null())
-            .output()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| format!("could not run {program}: {e}"))?;
+        // These commands print a line or two, far below a pipe's buffer, so waiting before reading is safe.
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() >= deadline => {
+                    // Kill and reap, so a stuck command does not block the worker for ever.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("{program} {} did not finish within {} s and was stopped.", args.join(" "), timeout.as_secs_f32()));
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(40)),
+                Err(e) => return Err(format!("could not wait for {program}: {e}")),
+            }
+        }
+        let out = child.wait_with_output().map_err(|e| format!("could not read the output of {program}: {e}"))?;
         Ok(Output {
             code: out.status.code(),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -178,7 +203,10 @@ pub enum Event {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Control {
     unit: String,
+    /// Fixed for this run: not Linux, no systemctl, no user name.
     unavailable: Option<String>,
+    /// The last `is-active` could not be run. Cleared by the next one that can.
+    poll_error: Option<String>,
     observed: Option<Active>,
     pending: Option<Verb>,
     /// The last command that failed: (what was asked, systemctl's stderr). Cleared by the next request.
@@ -187,7 +215,7 @@ pub struct Control {
 
 impl Control {
     pub fn new(unit: impl Into<String>) -> Control {
-        Control { unit: unit.into(), unavailable: None, observed: None, pending: None, error: None }
+        Control { unit: unit.into(), unavailable: None, poll_error: None, observed: None, pending: None, error: None }
     }
 
     pub fn unavailable(reason: impl Into<String>) -> Control {
@@ -222,7 +250,7 @@ impl Control {
     }
 
     pub fn state(&self) -> State {
-        if let Some(reason) = &self.unavailable {
+        if let Some(reason) = self.unavailable.as_ref().or(self.poll_error.as_ref()) {
             return State::Unavailable(reason.clone());
         }
         match (self.pending, &self.observed) {
@@ -284,10 +312,12 @@ impl Control {
             }
             Event::Polled(Ok(out)) => {
                 self.observed = Some(parse_is_active(&out));
+                self.poll_error = None;
             }
             Event::Polled(Err(e)) => {
-                // systemctl is gone or cannot be started: there is nothing to switch.
-                self.unavailable = Some(e);
+                // systemctl cannot be run right now: nothing is known, so nothing can be switched.
+                // The next poll that works brings the switch back.
+                self.poll_error = Some(e);
             }
         }
     }
@@ -326,7 +356,9 @@ pub enum Plan {
 
 /// `fake`: the value of `FACET_FAKE_SERVICE`. `screenshot`: this is a `FACET_SHOT` run, which never runs commands.
 pub fn plan(fake: Option<&str>, screenshot: bool, available: Result<String, String>) -> Plan {
-    if let Some(control) = fake.and_then(Control::fake) {
+    if let Some(spec) = fake {
+        // Asking for a fake state means "run nothing", also when the word is not one this app knows.
+        let control = Control::fake(spec).unwrap_or_else(|| Control::unavailable(format!("FACET_FAKE_SERVICE=\"{spec}\" is not a state this app knows.")));
         return Plan::Fixed { control, fake: true };
     }
     match available {
@@ -357,7 +389,8 @@ pub fn detail(state: &State, service: &Service, unit: &str) -> String {
         }
         (State::On, Service::Missing) => format!("systemd says {unit} is active, but there is no status file yet."),
         (State::On, Service::Unreadable(e)) => format!("systemd says {unit} is active, but its status file is not readable: {e}"),
-        (State::Off, Service::Live { .. }) => format!("systemd says {unit} is inactive, but something is still writing the status file."),
+        // Right after a stop the last snapshot is still fresh for a few seconds; that is not a contradiction.
+        (State::Off, Service::Live { age_ms, .. }) => format!("{unit} is inactive. Its last status was written {} ago.", human_age(*age_ms)),
         (State::Off, _) => format!("{unit} is inactive. The pen works as a plain pen: no scroll, zoom or modes."),
     }
 }
@@ -365,20 +398,23 @@ pub fn detail(state: &State, service: &Service, unit: &str) -> String {
 /// Ask once and feed the answer to the state machine.
 pub fn poll_once(control: &Mutex<Control>, runner: &dyn Runner) {
     let unit = control.lock().unwrap().unit.clone();
-    let result = runner.run(SYSTEMCTL, &is_active_args(&unit));
+    let result = runner.run(SYSTEMCTL, &is_active_args(&unit), POLL_TIMEOUT);
     control.lock().unwrap().apply(Event::Polled(result));
 }
 
-/// Run one request to the end, then ask systemd where things stand. The lock is not held while the command runs.
+/// Run one request to the end, then ask systemd where things stand. The lock is not held while commands run,
+/// and the request stays pending until the answer is in: the outcome and the new state arrive together.
 pub fn run_verb(control: &Mutex<Control>, runner: &dyn Runner, verb: Verb) {
     let unit = {
         let mut c = control.lock().unwrap();
         c.apply(Event::Requested(verb));
         c.unit.clone()
     };
-    let result = runner.run(SYSTEMCTL, &verb_args(verb, &unit));
-    control.lock().unwrap().apply(Event::Finished(verb, result));
-    poll_once(control, runner);
+    let result = runner.run(SYSTEMCTL, &verb_args(verb, &unit), VERB_TIMEOUT);
+    let readback = runner.run(SYSTEMCTL, &is_active_args(&unit), POLL_TIMEOUT);
+    let mut c = control.lock().unwrap();
+    c.apply(Event::Finished(verb, result));
+    c.apply(Event::Polled(readback));
 }
 
 /// The UI's handle: a snapshot to render and a way to ask. All commands run on the worker thread.
@@ -431,8 +467,12 @@ impl Handle {
     /// Ask for `verb`. The snapshot turns to Starting/Stopping at once; the worker does the rest.
     pub fn request(&self, verb: Verb) {
         if let Some(tx) = &self.tx {
-            self.shared.lock().unwrap().apply(Event::Requested(verb));
-            let _ = tx.send(verb);
+            let mut c = self.shared.lock().unwrap();
+            c.apply(Event::Requested(verb));
+            if tx.send(verb).is_err() {
+                // Nobody is left to run it: say so instead of showing "starting" for ever.
+                c.apply(Event::Finished(verb, Err("The service worker has stopped. Close and reopen Facet.".to_string())));
+            }
         }
     }
 }
@@ -452,18 +492,35 @@ mod tests {
     struct Fake {
         answers: Mutex<VecDeque<Result<Output, String>>>,
         calls: Arc<Mutex<Vec<String>>>,
+        /// Told when the runner is dropped, which is when the worker that owns it has ended.
+        dropped: Option<mpsc::Sender<()>>,
+        /// Called at the start of every run (to look at the state while a command is "running").
+        during: Option<Box<dyn Fn(&str) + Send>>,
+    }
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            if let Some(tx) = &self.dropped {
+                let _ = tx.send(());
+            }
+        }
     }
 
     impl Fake {
         fn new(answers: Vec<Result<Output, String>>) -> (Fake, Arc<Mutex<Vec<String>>>) {
             let calls = Arc::new(Mutex::new(vec![]));
-            (Fake { answers: Mutex::new(answers.into()), calls: calls.clone() }, calls)
+            (Fake { answers: Mutex::new(answers.into()), calls: calls.clone(), dropped: None, during: None }, calls)
         }
     }
 
     impl Runner for Fake {
-        fn run(&self, program: &str, args: &[String]) -> Result<Output, String> {
-            self.calls.lock().unwrap().push(format!("{program} {}", args.join(" ")));
+        fn run(&self, program: &str, args: &[String], timeout: Duration) -> Result<Output, String> {
+            assert!(timeout >= POLL_TIMEOUT, "every command gets a deadline");
+            let line = format!("{program} {}", args.join(" "));
+            if let Some(during) = &self.during {
+                during(&line);
+            }
+            self.calls.lock().unwrap().push(line);
             self.answers.lock().unwrap().pop_front().unwrap_or_else(|| out(3, "inactive\n", ""))
         }
     }
@@ -629,8 +686,8 @@ mod tests {
             assert!(matches!(plan(Some("on"), shot, ok()), Plan::Fixed { control, fake: true } if control.state() == State::On));
             assert!(matches!(plan(Some("failed: x"), shot, Err("no".into())), Plan::Fixed { fake: true, .. }));
         }
-        // an unknown fake word is ignored, not trusted
-        assert_eq!(plan(Some("banana"), false, ok()), Plan::Live(Control::new(UNIT)));
+        // an unknown fake word still means "run nothing"
+        assert!(matches!(plan(Some("banana"), false, ok()), Plan::Fixed { control, fake: true } if matches!(control.state(), State::Unavailable(r) if r.contains("banana"))));
     }
 
     #[test]
@@ -671,7 +728,9 @@ mod tests {
 
     #[test]
     fn the_worker_polls_runs_a_request_and_stops_when_the_handle_is_dropped() {
-        let (fake, calls) = Fake::new(vec![out(3, "inactive\n", ""), out(0, "", ""), out(0, "active\n", "")]);
+        let (mut fake, calls) = Fake::new(vec![out(3, "inactive\n", ""), out(0, "", ""), out(0, "active\n", "")]);
+        let (gone_tx, gone_rx) = mpsc::channel();
+        fake.dropped = Some(gone_tx);
         let (seen_tx, seen_rx) = mpsc::channel();
         let h = Handle::spawn(Control::new(UNIT), Box::new(fake), move || {
             let _ = seen_tx.send(());
@@ -683,6 +742,63 @@ mod tests {
         assert_eq!(h.snapshot().state(), State::On);
         assert_eq!(calls.lock().unwrap()[..3], ["systemctl is-active facetd@joe.service", "systemctl start facetd@joe.service", "systemctl is-active facetd@joe.service"]);
         drop(h);
+        gone_rx.recv_timeout(Duration::from_secs(5)).expect("the worker ends and drops its runner once the handle is gone");
+    }
+
+    #[test]
+    fn the_request_stays_pending_until_the_readback_is_in() {
+        let control = Arc::new(Mutex::new(observed("inactive")));
+        let (mut fake, _) = Fake::new(vec![out(0, "", ""), out(0, "active\n", "")]);
+        let seen = Arc::new(Mutex::new(vec![]));
+        let (watch, log) = (control.clone(), seen.clone());
+        // What a repaint would show while each command runs.
+        fake.during = Some(Box::new(move |line| log.lock().unwrap().push((line.to_string(), watch.lock().unwrap().state()))));
+        run_verb(&control, &fake, Verb::Start);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [("systemctl start facetd@joe.service".to_string(), State::Starting), ("systemctl is-active facetd@joe.service".to_string(), State::Starting)],
+            "never Off-and-tappable between the command and its readback"
+        );
+        assert_eq!(control.lock().unwrap().state(), State::On);
+    }
+
+    #[test]
+    fn a_poll_that_cannot_run_is_forgotten_when_the_next_one_works() {
+        let mut c = observed("active");
+        c.apply(Event::Polled(Err("could not run systemctl: Resource temporarily unavailable".into())));
+        assert!(matches!(c.state(), State::Unavailable(r) if r.contains("temporarily")));
+        assert_eq!(c.toggle_verb(), None);
+        c.apply(Event::Polled(out(0, "active\n", "")));
+        assert_eq!(c.state(), State::On, "the switch comes back");
+        // a machine where the switch can never work stays unavailable whatever a poll says
+        let mut fixed = Control::unavailable("not Linux");
+        fixed.apply(Event::Polled(out(0, "active\n", "")));
+        assert_eq!(fixed.state(), State::Unavailable("not Linux".into()));
+    }
+
+    #[test]
+    fn a_request_with_no_worker_left_says_so() {
+        let (tx, rx) = mpsc::channel();
+        drop(rx);
+        let h = Handle { shared: Arc::new(Mutex::new(observed("inactive"))), tx: Some(tx) };
+        h.request(Verb::Start);
+        let c = h.snapshot();
+        assert_eq!(c.state(), State::Off, "not stuck on Starting");
+        assert!(c.error().unwrap().1.contains("worker has stopped"));
+    }
+
+    /// The real runner, on harmless commands only (never systemctl): exit code, output, deadline.
+    #[cfg(unix)]
+    #[test]
+    fn the_os_runner_returns_output_and_stops_a_command_that_hangs() {
+        let sh = |script: &str, timeout| OsRunner.run("/bin/sh", &["-c".to_string(), script.to_string()], timeout);
+        let done = sh("echo inactive; echo why >&2; exit 3", Duration::from_secs(10)).unwrap();
+        assert_eq!((done.code, done.stdout.as_str(), done.stderr.as_str()), (Some(3), "inactive\n", "why\n"));
+        let started = std::time::Instant::now();
+        let hung = sh("sleep 30", Duration::from_millis(200)).unwrap_err();
+        assert!(hung.contains("did not finish within"), "{hung}");
+        assert!(started.elapsed() < Duration::from_secs(5), "stopped at the deadline, not after 30 s");
+        assert!(OsRunner.run("/nonexistent/facet-no-such-program", &[], Duration::from_secs(1)).unwrap_err().contains("could not run"));
     }
 
     #[test]
@@ -692,7 +808,7 @@ mod tests {
         assert_eq!(detail(&State::On, &healthy, UNIT), "facetd@joe.service \u{00B7} facetd 0.1.0 \u{00B7} status written 3 s ago");
         assert!(detail(&State::On, &stale, UNIT).contains("but its status file was last written"));
         assert!(detail(&State::On, &Service::Missing, UNIT).contains("no status file yet"));
-        assert!(detail(&State::Off, &healthy, UNIT).contains("still writing"));
+        assert_eq!(detail(&State::Off, &healthy, UNIT), "facetd@joe.service is inactive. Its last status was written 3 s ago.");
         assert!(detail(&State::Off, &Service::Missing, UNIT).contains("plain pen"));
         assert_eq!(detail(&State::Unavailable("why".into()), &healthy, UNIT), "why");
         assert_eq!(detail(&State::Failed("because".into()), &healthy, UNIT), "because");

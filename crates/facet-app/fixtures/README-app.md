@@ -41,5 +41,7 @@ Development switches (none are needed on the Surface):
 | `FACET_SHOT` | write a PNG of the window to this path after a few frames, then quit (window opens without taking focus) |
 
 The service switch runs `systemctl` only on Linux, only outside `FACET_SHOT` runs and only without
-`FACET_FAKE_SERVICE` (`control::plan`). The tests use a fake command runner and never start a process.
+`FACET_FAKE_SERVICE` (`control::plan`; an unknown fake word also runs nothing). The tests drive the state
+machine with a fake command runner and never run `systemctl`; one test runs `/bin/sh` to check the real
+runner's exit code, output and deadline handling.
 `screenshots/pen-page.sh` regenerates the `2x-` Pen page screenshots from `status.json` and `facet.toml` here.

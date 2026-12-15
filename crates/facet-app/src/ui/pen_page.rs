@@ -125,8 +125,11 @@ impl App {
         let Some(h) = self.hotspot else { return };
         let name = self.model.draft.default_mode.clone();
         let default_label = self.model.display_label(&name);
-        let labels: Vec<(String, String)> = self.model.mode_names().iter().map(|n| (n.clone(), self.model.display_label(n))).collect();
-        let lines = GESTURES.map(|g| pen::top_line(&self.model, &name, g));
+        // Only the top-button panel lists modes and gesture sentences.
+        let top = (h == Hotspot::Top).then(|| {
+            let labels: Vec<(String, String)> = self.model.mode_names().iter().map(|n| (n.clone(), self.model.display_label(n))).collect();
+            (labels, GESTURES.map(|g| pen::top_line(&self.model, &name, g)))
+        });
         let mut close = false;
         let Some(mode) = self.model.draft.modes.get_mut(&name) else { return };
         card(ui, |ui| {
@@ -153,7 +156,8 @@ impl App {
                     side_drag_editor(ui, mode);
                 }
                 Hotspot::Top => {
-                    top_gesture_editor(ui, mode, &name, true, &default_label, &labels, Some(&lines));
+                    let (labels, lines) = top.as_ref().expect("built above for the top button");
+                    top_gesture_editor(ui, mode, &name, true, &default_label, labels, Some(lines));
                     text_row(ui, |ui| {
                         dot(ui, ACCENT);
                         ui.label(RichText::new(pen::safety_rule(&default_label)).size(SIZE_META).color(TEXT));
