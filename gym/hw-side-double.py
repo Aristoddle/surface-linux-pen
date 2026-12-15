@@ -49,5 +49,5 @@ modes = [l["mode"] for l in lines]
 seq = [m for i, m in enumerate(modes) if i == 0 or m != modes[i - 1]]
 eraser_seen = any(l["eraser"] for l in lines)
 print("mode sequence:", seq, "| lines:", len(lines), "| eraser reported during flicker:", eraser_seen)
-ok = seq == ["click", "scroll", "click"] and not eraser_seen
+ok = seq == ["click", "nav", "click"] and not eraser_seen
 sys.exit(0 if ok else 1)

@@ -250,6 +250,11 @@ impl Engine {
         vec![]
     }
 
+    /// Display name of the current mode (its `label`, or the mode name when it has none).
+    pub fn mode_label(&self) -> String {
+        self.label(&self.mode)
+    }
+
     fn label(&self, mode: &str) -> String {
         self.cfg.mode(mode).label.clone().unwrap_or_else(|| mode.to_string())
     }
@@ -299,13 +304,19 @@ impl Engine {
     /// Clock tick: settles a pending tool change, releases a lone hover click, applies a mode's idle timeout.
     pub fn tick(&mut self, now_ms: u64) -> Vec<Out> {
         let mut out = vec![];
-        if !self.pen.touch {
+        // During a contact the tool is frozen, except that losing the pen altogether must still end the contact.
+        if !self.pen.touch || self.raw_tool().is_none() {
             out.extend(self.settle_tool(now_ms, false));
         }
         if let Some(t1) = self.pending_click {
-            if now_ms.saturating_sub(t1) > SIDE_DOUBLE_GAP_MS {
+            // A second press that began inside the window and is still short enough to be a click is in
+            // progress: its release decides, not the clock.
+            let second_held = self.side == Side::Withheld
+                && self.side_press_ms.saturating_sub(t1) <= SIDE_DOUBLE_GAP_MS
+                && now_ms.saturating_sub(self.side_press_ms) <= SIDE_CLICK_MAX_MS;
+            if !second_held && now_ms.saturating_sub(t1) > SIDE_DOUBLE_GAP_MS {
                 self.pending_click = None;
-                let full = self.cfg.mode(&self.mode).tip_drag != DragAction::Passthrough;
+                let full = self.cfg.mode(&self.mode).never_clicks();
                 if self.tool.is_some() && !full {
                     out.extend(click());
                 }
@@ -350,7 +361,10 @@ impl Engine {
                 out.push(Out::Stylus(vec![Raw::new(EV_KEY, BTN_STYLUS, 0), Raw::syn()]));
             }
             self.side = Side::Up;
-            self.pending_click = None;
+            // A finished hover click whose double-click window is cut short by the pen leaving is still a click.
+            if self.pending_click.take().is_some() && new.is_none() && !self.cfg.mode(&self.mode).never_clicks() {
+                out.extend(click());
+            }
             out.push(Out::Stylus(vec![Raw::new(EV_KEY, old.code(), 0), Raw::syn()]));
         }
         if let Some(n) = new {
@@ -366,6 +380,17 @@ impl Engine {
         out
     }
 
+    /// The pen vanished while touching: end whatever the contact was doing, as a tip-up would have.
+    fn lose_contact(&mut self) -> Vec<Out> {
+        self.pen.touch = false;
+        self.pen.pressure = 0;
+        match self.drag.take() {
+            Some(d) if d.active => vec![Out::DragEnd],
+            Some(_) => vec![], // a swallowed contact never reached the desktop
+            None => vec![Out::Stylus(vec![Raw::new(EV_KEY, BTN_TOUCH, 0), Raw::new(EV_ABS, ABS_PRESSURE, 0), Raw::syn()])],
+        }
+    }
+
     fn settle_tool(&mut self, now: u64, touch_began: bool) -> Vec<Out> {
         let raw = self.raw_tool();
         if raw == self.tool {
@@ -379,8 +404,18 @@ impl Engine {
             if touch_began && raw.is_some() {
                 return self.set_tool(raw); // the end that touched is the tool for this contact
             }
-            if !matches!(self.tool_pending, Some((t, _)) if t == raw) {
-                self.tool_pending = Some((raw, now)); // frozen during contact; settles after lift
+            let since = match self.tool_pending {
+                Some((t, s)) if t == raw => s,
+                _ => {
+                    self.tool_pending = Some((raw, now)); // frozen during contact; settles after lift
+                    now
+                }
+            };
+            // ...unless the pen is simply gone (no tip-up arrived): then the contact is over.
+            if raw.is_none() && now.saturating_sub(since) >= PROX_OUT_HOLD_MS {
+                let mut out = self.lose_contact();
+                out.extend(self.set_tool(None));
+                return out;
             }
             return vec![];
         }
@@ -421,16 +456,23 @@ impl Engine {
             rest.push(e);
         }
         let touch_began = self.pen.touch && !before_touch;
-        let mut out = self.settle_tool(now, touch_began);
+        // On the frame the tip lifts, the lift belongs to the tool that made the contact: a tool change that
+        // was waiting settles on the next tick, after the tip-up has gone out.
+        let touch_ended = before_touch && !self.pen.touch;
+        let mut out = if touch_ended && self.tool.is_some() { vec![] } else { self.settle_tool(now, touch_began) };
         if self.tool.is_none() {
+            // The pen left range mid-drag (no tip-up seen): the drag is over, and Ctrl must not stay held.
+            if self.drag.take().is_some_and(|d| d.active) {
+                out.push(Out::DragEnd);
+            }
             return out;
         }
         let rubber = self.tool == Some(Tool::Rubber);
         let mode = self.cfg.mode(&self.mode);
         let action = mode.side_drag;
-        let full_switch = mode.tip_drag != DragAction::Passthrough;
+        let full_switch = mode.never_clicks();
         let tip_action = mode.tip_drag;
-        let hold_side = (action != DragAction::Passthrough || mode.side_double.is_some() || full_switch) && !rubber;
+        let hold_side = full_switch || ((action != DragAction::Passthrough || mode.side_double.is_some()) && !rubber);
 
         // 1. Ongoing drag: swallow everything until the tip lifts.
         if let Some(mut d) = self.drag.take() {
@@ -440,6 +482,9 @@ impl Engine {
                 if full_switch && !d.eraser {
                     let want = if self.pen.side { action } else { tip_action };
                     if want != DragAction::Passthrough && want != d.action {
+                        if d.active {
+                            out.push(Out::DragEnd); // zoom -> pan: let go of Ctrl now, not at the next step
+                        }
                         d.action = want;
                         d.last = (self.pen.x, self.pen.y);
                         d.rem_v = 0.0;
@@ -568,7 +613,7 @@ impl Engine {
     fn hover_release(&mut self, now: u64) -> Vec<Out> {
         let bound = self.cfg.mode(&self.mode).side_double.clone();
         // Full-switch mode: the pen never clicks. Its side clicks only count toward a double-click.
-        let full = self.cfg.mode(&self.mode).tip_drag != DragAction::Passthrough;
+        let full = self.cfg.mode(&self.mode).never_clicks();
         let one = |on: bool| if on { click() } else { vec![] };
         let quick = now.saturating_sub(self.side_press_ms) <= SIDE_CLICK_MAX_MS;
         if !quick || bound.is_none() {

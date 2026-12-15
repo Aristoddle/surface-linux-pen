@@ -2,7 +2,7 @@
 
 The Surface Pen on joe-surface, as mapped by `facetd`. Last changed 2026-12-14. The mapping lives in
 `~/.config/facet/facet.toml` (the built-in default is `DEFAULT_TOML` in `crates/facet-core/src/config.rs`);
-the service reloads it within a second of a save.
+the service reloads it about a second after a save.
 
 ## Two modes
 
@@ -11,7 +11,7 @@ the service reloads it within a second of a save.
 | Tip on the screen | clicks, drags, draws with pressure | pans the page; never clicks |
 | Side button + tip | right click / right drag | zoom: swipe up = in, down = out |
 | Side button pressed during a drag | (part of the right click) | turns the pan into a zoom; release = pan again |
-| Side click while hovering | right click under the pen (0.4 s late) | nothing |
+| Side click while hovering | right click under the pen (0.4 s late, or at once if the pen touches down or leaves first) | nothing |
 | Eraser end on the screen | erases | zoom: up or right = in, down or left = out |
 
 **Switch modes: double-click the side button while the pen hovers.** Same gesture both ways, no pen flip.
@@ -77,7 +77,7 @@ launcher runs it through XWayland (`env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET`), 
 
 | Piece | Runs as | Does |
 |---|---|---|
-| `facetd@joe.service` | root, sandboxed | grabs the stylus, emits "Facet Stylus" + "Facet Pointer", writes `/run/facet/status.json` and the live feed `/run/facet/live.sock` |
+| `facetd@joe.service` | root, sandboxed | grabs the stylus, emits "Facet Stylus" + "Facet Pointer", writes `/run/facet/status.json` (world-readable: mode and health only) and the live feed `/run/facet/live.sock` (owner-only: pen position and bound commands, readable by the pen's user) |
 | `facet-session.service` (user) | you | reads the live feed; opens the panel for gestures bound to `open = "panel"` |
 | `gym/gym.py` (Facet Gym) | you | the test gym, and the pen panel for now: canvas, live pen picture, self-ticking checklist; logs what the window received next to what facetd reported, to `~/.local/state/facet/gym-*.jsonl` |
 | `/etc/libwacom/facet-surface-*.{tablet,stylus}` | - | tells GNOME the clone is a Surface Pen (pressure, one button, eraser, no tilt) |

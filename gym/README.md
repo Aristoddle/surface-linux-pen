@@ -20,4 +20,8 @@ using the pen: an injected stroke and a real one collide.
 | Script | Checks |
 |---|---|
 | `hw-side-double.py` | hover side double-click toggles the mode; pen/eraser flicker never reports the eraser |
-| `hw-nav.py` | Nav pan and side-zoom emit wheel steps (needs the pen's Bluetooth link awake) |
+| `hw-nav.py` | side double-click enters Nav; pan and side-zoom emit wheel steps; aborts before touching if Nav was not entered |
+
+`scripts/e2e.sh` is the third check: it runs a second, test-named `facetd` whose devices are hidden from the
+desktop and checks ink passthrough, side-drag scroll and side-tap replay. The real pen is unresponsive for the
+~10 s it runs.
