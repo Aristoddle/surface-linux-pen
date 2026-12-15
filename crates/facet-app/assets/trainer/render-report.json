@@ -1,0 +1,82 @@
+{
+  "blender": "5.2.2 LTS",
+  "size": "720x405",
+  "fps": 24,
+  "quality": 72,
+  "samples": 24,
+  "clips": {
+    "hover": {
+      "frames": 60,
+      "of": 60,
+      "seconds": 203.6,
+      "bytes": 558826
+    },
+    "tap": {
+      "frames": 60,
+      "of": 60,
+      "seconds": 177.6,
+      "bytes": 621824
+    },
+    "pressure": {
+      "frames": 60,
+      "of": 60,
+      "seconds": 174.4,
+      "bytes": 607578
+    },
+    "side-hover": {
+      "frames": 60,
+      "of": 60,
+      "seconds": 171.2,
+      "bytes": 635136
+    },
+    "side-tap": {
+      "frames": 60,
+      "of": 60,
+      "seconds": 202.1,
+      "bytes": 636320
+    },
+    "side-drag": {
+      "frames": 60,
+      "of": 60,
+      "seconds": 179.5,
+      "bytes": 700016
+    },
+    "eraser": {
+      "frames": 60,
+      "of": 60,
+      "seconds": 174.3,
+      "bytes": 608808
+    },
+    "top-single": {
+      "frames": 60,
+      "of": 60,
+      "seconds": 169.5,
+      "bytes": 637328
+    },
+    "top-double": {
+      "frames": 60,
+      "of": 60,
+      "seconds": 203.1,
+      "bytes": 660226
+    },
+    "top-hold": {
+      "frames": 60,
+      "of": 60,
+      "seconds": 177.8,
+      "bytes": 694418
+    },
+    "zoom": {
+      "frames": 84,
+      "of": 84,
+      "seconds": 240.8,
+      "bytes": 1071722
+    }
+  },
+  "total": {
+    "frames": 684,
+    "bytes": 7432202,
+    "render_seconds_summed": 2073.9,
+    "wall_seconds": 729,
+    "note": "three Blender processes side by side at background priority (taskpolicy -b) on joe-macbook-m5, 2026-12-14"
+  }
+}

@@ -365,7 +365,7 @@ class Scene:
         sc.collection.objects.link(cam)
         cam.location = CAM_POS
         cam.rotation_euler = (CAM_AIM - CAM_POS).to_track_quat("-Z", "Y").to_euler()
-        cam.data.lens = 65.0
+        cam.data.lens = 62.0
         sc.camera = cam
 
         for name, pos, energy, color, size in (
