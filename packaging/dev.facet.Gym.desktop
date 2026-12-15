@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Facet Gym
+Comment=Try and test the Surface Pen: ink, pressure, eraser, Nav pan and zoom, with a self-ticking checklist
+Exec=/usr/bin/python3 -I %h/Code/facet/gym/gym.py
+Icon=input-tablet
+Categories=Utility;
+StartupWMClass=dev.facet.Gym

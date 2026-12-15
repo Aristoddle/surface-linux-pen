@@ -11,8 +11,8 @@ import json, os, socket, subprocess, sys, time, tomllib
 SOCK = "/run/facet/live.sock"
 CONFIG = os.environ.get("FACET_CONFIG", os.path.expanduser("~/.config/facet/facet.toml"))
 HERE = os.path.dirname(os.path.abspath(__file__))
-# What each `open = "..."` name starts. "panel" is the Playground until the Facet app's pen page is merged.
-OPENERS = {"panel": ["/usr/bin/python3", "-I", os.path.join(HERE, "playground.py")]}
+# What each `open = "..."` name starts. "panel" is the Gym until the Facet app's pen page is merged.
+OPENERS = {"panel": ["/usr/bin/python3", "-I", os.path.join(os.path.dirname(HERE), "gym", "gym.py")]}
 
 
 def bound_open(mode, gesture):

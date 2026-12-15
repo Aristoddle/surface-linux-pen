@@ -60,7 +60,7 @@ launcher runs it through XWayland (`env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET`), 
 |---|---|---|
 | `facetd@joe.service` | root, sandboxed | grabs the stylus, emits "Facet Stylus" + "Facet Pointer", writes `/run/facet/status.json` and the live feed `/run/facet/live.sock` |
 | `facet-session.service` (user) | you | reads the live feed; opens the panel for gestures bound to `open = "panel"` |
-| `scripts/playground.py` | you | the pen panel for now: canvas, live pen picture, checklist; logs to `~/.local/state/facet/` |
+| `gym/gym.py` (Facet Gym) | you | the test gym, and the pen panel for now: canvas, live pen picture, self-ticking checklist; logs what the window received next to what facetd reported, to `~/.local/state/facet/gym-*.jsonl` |
 | `/etc/libwacom/facet-surface-*.{tablet,stylus}` | - | tells GNOME the clone is a Surface Pen (pressure, one button, eraser, no tilt) |
 
 Stop `facetd@joe` and the plain pen is back.

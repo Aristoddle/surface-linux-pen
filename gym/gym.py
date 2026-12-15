@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Facet Playground: a canvas to try the pen on, with a live pen diagram and a checklist that ticks itself.
+"""Facet Gym: a canvas to try the pen on, with a live pen diagram and a checklist that ticks itself.
 
 Left: an infinite canvas. Ink follows pressure, the eraser end erases, side-button drag pans it (the canvas moves
 exactly with the pen), and Zoom mode zooms it around the pen. Right: the pen, lit up from facetd's live feed
@@ -43,7 +43,7 @@ CHECKS = [
 
 LOG_DIR = os.path.expanduser("~/.local/state/facet")
 os.makedirs(LOG_DIR, exist_ok=True)
-LOG = open(os.path.join(LOG_DIR, time.strftime("playground-%Y%m%d-%H%M%S.jsonl")), "w", buffering=1)
+LOG = open(os.path.join(LOG_DIR, time.strftime("gym-%Y%m%d-%H%M%S.jsonl")), "w", buffering=1)
 
 
 def log(kind, **kw):
@@ -168,7 +168,7 @@ def draw_panel(_area, cr, w, h):
     cr.set_source_rgba(*rgb(SEP))
     cr.rectangle(0, 0, 1, h)
     cr.fill()
-    text(cr, "FACET · PLAYGROUND", 40, 62, 21, ACCENT, bold=True)
+    text(cr, "FACET · GYM", 40, 62, 21, ACCENT, bold=True)
     if S.service:
         state, col = ("Pen on screen" if L["touching"] else "Pen in range" if L["in_range"] else "Pen away"), (GREEN if L["in_range"] else TEXT2)
     else:
@@ -362,7 +362,7 @@ def build(app):
                     background: {ELEV}; color: {TEXT}; border: 1px solid {SEP}; }}
     """.encode())
     Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
-    win = Gtk.ApplicationWindow(application=app, title="Facet Playground")
+    win = Gtk.ApplicationWindow(application=app, title="Facet Gym")
     root = Gtk.Box()
     S.canvas = Gtk.DrawingArea(hexpand=True, vexpand=True)
     S.canvas.set_draw_func(draw_canvas)
@@ -513,6 +513,6 @@ if __name__ == "__main__":
     if len(sys.argv) > 2 and sys.argv[1] == "--selftest":
         selftest(sys.argv[2])
     else:
-        app = Gtk.Application(application_id="dev.facet.Playground")
+        app = Gtk.Application(application_id="dev.facet.Gym")
         app.connect("activate", build)
         app.run([])
