@@ -7,7 +7,7 @@ mod pen_page;
 mod trainer_page;
 
 use crate::control;
-use crate::edit::{self, DeleteBlocked, EditModel, Gesture, PressureEnd, TOP_GESTURES};
+use crate::edit::{self, AutoSave, DeleteBlocked, EditModel, Gesture, PressureEnd, SaveState, TOP_GESTURES};
 use crate::live;
 use crate::nav::{self, Advanced, Page};
 use crate::pen::{self, Hotspot};
@@ -41,7 +41,9 @@ pub struct App {
     model: EditModel,
     /// Why the draft started from the defaults although a file exists (it did not parse or read).
     load_problem: Option<String>,
-    /// The file changed on disk while there were unsaved edits.
+    /// When the draft last changed and how the last write went: decides when changes are written.
+    autosave: AutoSave,
+    /// The file changed on disk while a change of ours was not written yet (ours then replaces it).
     disk_changed: bool,
     service: Service,
     last_poll: Option<Instant>,
@@ -68,8 +70,6 @@ pub struct App {
     rename_buf: String,
     rename_err: Option<String>,
     confirm_delete: bool,
-    /// Result of the last Save or Revert: (is_error, text).
-    notice: Option<(bool, String)>,
     sys_source: Source,
     sys: SystemInfo,
     /// The Trainer page's session and clip. Made the first time the page is opened.
@@ -115,6 +115,7 @@ impl App {
             clock: env("FACET_NOW_MS").and_then(|v| v.parse().ok()),
             load_problem: load_problem(&loaded),
             cfg_path,
+            autosave: AutoSave::new(&model.draft),
             model,
             disk_changed: false,
             service: Service::Missing,
@@ -135,7 +136,6 @@ impl App {
             rename_buf: String::new(),
             rename_err: None,
             confirm_delete: false,
-            notice: None,
             sys_source: system::source(cfg!(target_os = "linux"), env("FACET_SYSROOT")),
             sys: SystemInfo::default(),
             trainer: None,
@@ -146,7 +146,8 @@ impl App {
             frames: 0,
             shot,
         };
-        // Screenshot runs only: show the unsaved state without anyone clicking.
+        // Screenshot runs only: make a change without anyone clicking. The first frame sees it as an edit, so it is
+        // written after the quiet period like any other (a screenshot run's config is a scratch copy).
         if let Some(what) = env("FACET_SHOT_EDIT").filter(|_| app.shot.is_some()) {
             if what == "bindings" {
                 // A gesture with several actions, one of them a chord that is not one yet.
@@ -158,10 +159,6 @@ impl App {
                 app.model.draft.tuning.scroll_mm_per_detent = 6.5;
                 app.model.draft.tuning.natural_scroll = false;
                 app.model.draft.tuning.pressure_gamma = 0.6;
-            }
-            // ...and, when asked, push that edit through the real Save path.
-            if env("FACET_SHOT_SAVE").is_some() {
-                app.save();
             }
         }
         app.poll();
@@ -186,14 +183,19 @@ impl App {
         self.service = service::read(&self.status_path, self.now_ms());
         let loaded = store::load(&self.cfg_path);
         if loaded.config() != self.model.saved() {
-            // Someone else wrote the file (chezmoi, an editor). Follow it unless that would drop edits.
+            // Someone else wrote the file (chezmoi, an editor). Follow it, unless a change of ours is not written
+            // yet: that write then replaces their file, and the status line says so.
             let had_edits = self.model.can_revert();
             self.model.set_on_disk(loaded.config().cloned());
             if had_edits {
                 self.disk_changed = true;
             } else {
                 self.model.revert();
+                self.autosave.sync(&self.model.draft);
             }
+        }
+        if !self.model.is_dirty() {
+            self.disk_changed = false;
         }
         self.load_problem = load_problem(&loaded);
         if let Some(root) = self.sys_source.root() {
@@ -201,27 +203,39 @@ impl App {
         }
     }
 
-    fn save(&mut self) {
-        match store::save_atomic(&self.cfg_path, &self.model.draft) {
-            Ok(()) => {
-                self.model.set_on_disk(Some(self.model.draft.clone()));
-                self.disk_changed = false;
-                self.load_problem = None;
-                self.notice = Some((false, self.service.saved_notice().into()));
-            }
-            Err(e) => self.notice = Some((true, format!("{}{}", e.to_string()[..1].to_uppercase(), &e.to_string()[1..]))),
+    /// Write the draft now. `store::save_atomic` refuses anything `Config::parse` would reject.
+    fn write(&mut self) {
+        let result = store::save_atomic(&self.cfg_path, &self.model.draft);
+        if result.is_ok() {
+            self.model.set_on_disk(Some(self.model.draft.clone()));
+            self.disk_changed = false;
+            self.load_problem = None;
+        }
+        self.autosave.wrote(result.map_err(|e| e.to_string()));
+    }
+
+    /// Once a frame, after the pages had their chance to edit the draft: write it when it has been still long enough.
+    fn apply_changes(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        if self.autosave.observe(&self.model.draft, now) {
+            // Show "Saving…" at once.
+            ctx.request_repaint();
+        }
+        if self.autosave.due(&self.model, now) {
+            self.write();
+        }
+        if let Some(wait) = self.autosave.wait(&self.model, now) {
+            ctx.request_repaint_after(wait);
         }
     }
 
-    fn revert(&mut self) {
-        let loaded = store::load(&self.cfg_path);
-        self.model.set_on_disk(loaded.config().cloned());
-        self.model.revert();
-        self.load_problem = load_problem(&loaded);
-        self.disk_changed = false;
+    /// Back to the config as it was when the app started, written at once.
+    fn undo_changes(&mut self) {
+        self.model.undo();
+        self.autosave.sync(&self.model.draft);
         self.confirm_delete = false;
         self.rename_for.clear();
-        self.notice = Some((false, if loaded.config().is_some() { "Reverted to the file on disk.".into() } else { "Reverted to the built-in defaults.".into() }));
+        self.write();
     }
 }
 
@@ -512,43 +526,32 @@ fn device_tile(ui: &mut egui::Ui, title: &str, dev: Option<&DeviceStatus>, live:
     });
 }
 
-// ---------- save bar ----------
+// ---------- status line ----------
 
 impl App {
-    fn save_bar(&mut self, ctx: &egui::Context) {
-        let frame = egui::Frame::new().fill(SURFACE).inner_margin(Margin::symmetric(SP_XL as i8, SP_MD as i8));
-        egui::TopBottomPanel::bottom("savebar").frame(frame).show(ctx, |ui| {
-            if self.disk_changed {
-                banner(ui, WARNING, "facet.toml changed on disk while you were editing", "Save replaces the file with your edits. Revert loads the new file and drops your edits.", false);
-            }
-            let validation = self.model.validation();
-            let (color, state) = match (&validation, &self.load_problem, self.model.saved().is_some(), self.model.is_dirty()) {
-                (Err(e), ..) => (DANGER, format!("Cannot save: {e}")),
-                (_, Some(p), false, _) => (
-                    WARNING,
-                    format!("The file on disk is not valid: {}. Showing the defaults. Save replaces the file and keeps a copy as facet.toml.invalid.bak.", store::one_line(p)),
-                ),
-                (_, _, false, _) => (WARNING, "Not saved yet: there is no config file. Save creates it.".to_string()),
-                (_, _, true, true) => (WARNING, "Unsaved changes".to_string()),
-                (_, _, true, false) => (FRESH, "Saved: matches the file on disk".to_string()),
-            };
+    /// One thin line at the bottom: whether the file holds what is shown, where it is, and Undo.
+    fn status_line(&mut self, ctx: &egui::Context) {
+        let frame = egui::Frame::new().fill(SURFACE).inner_margin(Margin::symmetric(SP_XL as i8, 4));
+        let problem = self.load_problem.as_deref().map(store::one_line);
+        let state = self.autosave.state(&self.model, problem.as_deref());
+        let (color, text) = match &state {
+            SaveState::Saved => (FRESH, self.service.saved_notice().to_string()),
+            SaveState::Saving => (ACCENT, "Saving\u{2026}".to_string()),
+            SaveState::NotSaved { reason, error } => (if *error { DANGER } else { WARNING }, format!("Not saved: {reason}")),
+        };
+        egui::TopBottomPanel::bottom("status_line").frame(frame).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if primary_button(ui, self.model.can_save(), "Save").clicked() {
-                        self.save();
+                    if button(ui, self.model.can_undo(), "Undo changes").clicked() {
+                        self.undo_changes();
                     }
-                    if button(ui, self.model.can_revert() || self.disk_changed, "Revert").clicked() {
-                        self.revert();
-                    }
-                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        text_row(ui, |ui| {
-                            dot(ui, color);
-                            ui.label(RichText::new(state).color(TEXT));
-                        });
+                    ui.with_layout(Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| {
+                        ui.spacing_mut().interact_size.y = 0.0;
+                        dot(ui, color);
+                        ui.label(RichText::new(text).color(TEXT));
                         ui.label(meta(paths::shown(&self.cfg_path)));
-                        if let Some((is_err, text)) = &self.notice {
-                            ui.label(RichText::new(text).size(SIZE_META).color(if *is_err { DANGER } else { TEXT_2 }));
+                        if self.disk_changed {
+                            ui.label(RichText::new("facet.toml changed on disk while you were editing; your change replaces it.").size(SIZE_META).color(WARNING));
                         }
                     });
                 });
@@ -740,7 +743,7 @@ impl App {
                             self.confirm_delete = true;
                         }
                     } else {
-                        ui.label(format!("Delete \"{name}\"? Nothing is written until you Save, and Revert brings it back."));
+                        ui.label(format!("Delete \"{name}\"? It is gone from facet.toml at once. Undo changes brings back the config the app started with."));
                         ui.horizontal(|ui| {
                             if danger_button(ui, true, "Delete").clicked() {
                                 action = Some(Action::Delete);
@@ -869,7 +872,7 @@ fn tuning_page(ui: &mut egui::Ui, t: &mut Tuning) {
             if button(ui, *t != defaults, "Reset tuning to defaults").clicked() {
                 *t = defaults.clone();
             }
-            note(ui, "Changes the draft only. Nothing is written until you Save.");
+            note(ui, "Written at once, like every change here.");
         });
     });
 }
@@ -1026,9 +1029,9 @@ impl eframe::App for App {
         self.poll();
         self.live_shown.store(matches!(self.page, Page::Pen | Page::Trainer), Ordering::Relaxed);
         self.header(ctx);
-        // The Trainer edits nothing: no Save bar there.
+        // The Trainer edits nothing: no status line there.
         if self.page != Page::Trainer {
-            self.save_bar(ctx);
+            self.status_line(ctx);
         }
         let frame = egui::Frame::new().fill(CANVAS).inner_margin(Margin::same(SP_XL as i8));
         if self.page == Page::Advanced {
@@ -1062,6 +1065,7 @@ impl eframe::App for App {
                 self.page_scroll().show(ui, |ui| system_page(ui, &self.sys_source, &self.sys));
             }
         });
+        self.apply_changes(ctx);
         self.screenshot(ctx);
         ctx.request_repaint_after(POLL);
     }
