@@ -4,8 +4,21 @@ use crate::engine::*;
 // IPTS stylus on the Surface Laptop 1 reports roughly 10 units per 0.1 mm; any fixed value works for the logic.
 const G: Geometry = Geometry { x_units_per_mm: 10.0, y_units_per_mm: 10.0 };
 
+/// The first mapping (side+drag scrolls by default, no side double-click): the older tests exercise it.
+const SCROLL_FIRST: &str = r#"
+version = 1
+default_mode = "ink"
+[modes.ink]
+side_drag = "scroll"
+top_double = { goto = "zoom" }
+[modes.zoom]
+side_drag = "zoom"
+top_double = { goto = "ink" }
+timeout_s = 30
+"#;
+
 fn eng() -> Engine {
-    Engine::new(Config::default(), G, 0)
+    Engine::new(Config::parse(SCROLL_FIRST).unwrap(), G, 0)
 }
 
 fn frame(e: &mut Engine, evs: &[(u16, u16, i32)], t: u64) -> Vec<Out> {
@@ -40,8 +53,10 @@ fn hover(e: &mut Engine, x: i32, y: i32) {
 #[test]
 fn default_config_is_joes_mapping() {
     let c = Config::default();
-    assert_eq!(c.default_mode, "ink");
-    assert_eq!(c.modes["ink"].side_drag, DragAction::Scroll);
+    assert_eq!(c.default_mode, "click");
+    assert_eq!(c.modes["click"].side_drag, DragAction::Passthrough);
+    assert_eq!(c.modes["click"].side_double, Some(Trigger { goto: Some("scroll".into()) }));
+    assert_eq!(c.modes["scroll"].side_drag, DragAction::Scroll);
     assert_eq!(c.modes["zoom"].side_drag, DragAction::Zoom);
     assert_eq!(c.modes["zoom"].timeout_s, Some(30));
     // round-trips through TOML unchanged (the app writes what facetd reads)
@@ -50,9 +65,11 @@ fn default_config_is_joes_mapping() {
 
 #[test]
 fn config_rejects_unknown_goto_and_unknown_keys() {
-    let bad = DEFAULT_TOML.replace("goto = \"zoom\"", "goto = \"zom\"");
+    let bad = DEFAULT_TOML.replace("side_double = { goto = \"scroll\" }", "side_double = { goto = \"scrol\" }");
     assert!(matches!(Config::parse(&bad), Err(ConfigError::UnknownGoto { .. })));
     let typo = DEFAULT_TOML.replace("side_drag = \"scroll\"", "side_drga = \"scroll\"");
+    assert_ne!(typo, DEFAULT_TOML);
+    assert_ne!(bad, DEFAULT_TOML);
     assert!(matches!(Config::parse(&typo), Err(ConfigError::Toml(_))));
 }
 
@@ -155,4 +172,116 @@ fn eraser_is_never_hijacked() {
     frame(&mut e, &[(EV_KEY, BTN_TOOL_RUBBER, 1), (EV_ABS, ABS_X, 1), (EV_ABS, ABS_Y, 1)], 1);
     let out = frame(&mut e, &[(EV_KEY, BTN_STYLUS, 1), (EV_KEY, BTN_TOUCH, 1)], 2);
     assert_eq!(stylus_keys(&out), vec![(BTN_STYLUS, 1), (BTN_TOUCH, 1)]);
+}
+
+// ---- tool settling (measured flicker: pen/eraser bit flips ~45 ms apart in hover)
+
+fn tool_keys(out: &[Out]) -> Vec<(u16, i32)> {
+    stylus_keys(out).into_iter().filter(|(c, _)| *c == BTN_TOOL_PEN || *c == BTN_TOOL_RUBBER).collect()
+}
+
+#[test]
+fn hover_tool_flicker_never_reaches_the_desktop() {
+    let mut e = eng();
+    let mut all = frame(&mut e, &[(EV_KEY, BTN_TOOL_PEN, 1), (EV_ABS, ABS_X, 100), (EV_ABS, ABS_Y, 100)], 0);
+    for i in 0..10u64 {
+        let (pen, rub) = if i % 2 == 0 { (0, 1) } else { (1, 0) };
+        all.extend(frame(&mut e, &[(EV_KEY, BTN_TOOL_PEN, pen), (EV_KEY, BTN_TOOL_RUBBER, rub)], 10 + i * 45));
+        all.extend(e.tick(10 + i * 45 + 20));
+    }
+    assert_eq!(tool_keys(&all), vec![(BTN_TOOL_PEN, 1)], "one proximity-in, no flicker");
+    assert!(!e.pen().rubber);
+}
+
+#[test]
+fn a_real_flip_to_the_eraser_settles_after_80ms_and_prox_out_after_120ms() {
+    let mut e = eng();
+    let mut all = frame(&mut e, &[(EV_KEY, BTN_TOOL_PEN, 1), (EV_ABS, ABS_X, 100), (EV_ABS, ABS_Y, 100)], 0);
+    all.extend(frame(&mut e, &[(EV_KEY, BTN_TOOL_PEN, 0), (EV_KEY, BTN_TOOL_RUBBER, 1)], 10));
+    all.extend(e.tick(60));
+    assert_eq!(tool_keys(&all), vec![(BTN_TOOL_PEN, 1)], "not yet");
+    all.extend(e.tick(95));
+    assert_eq!(tool_keys(&all), vec![(BTN_TOOL_PEN, 1), (BTN_TOOL_PEN, 0), (BTN_TOOL_RUBBER, 1)]);
+    assert!(e.pen().rubber);
+    let mut out = frame(&mut e, &[(EV_KEY, BTN_TOOL_RUBBER, 0)], 200);
+    out.extend(e.tick(300));
+    assert!(tool_keys(&out).is_empty(), "proximity-out held for 120 ms");
+    out.extend(e.tick(325));
+    assert_eq!(tool_keys(&out), vec![(BTN_TOOL_RUBBER, 0)]);
+    assert!(!e.pen().in_range);
+}
+
+#[test]
+fn the_tool_is_frozen_for_the_whole_contact_and_latched_at_touch() {
+    let mut e = eng();
+    frame(&mut e, &[(EV_KEY, BTN_TOOL_PEN, 1), (EV_ABS, ABS_X, 100), (EV_ABS, ABS_Y, 100)], 0);
+    // flicker says "pen" but the eraser end lands: the contact is an eraser contact from its first frame
+    let down = frame(&mut e, &[(EV_KEY, BTN_TOOL_PEN, 0), (EV_KEY, BTN_TOOL_RUBBER, 1), (EV_KEY, BTN_TOUCH, 1)], 5);
+    assert_eq!(stylus_keys(&down), vec![(BTN_TOOL_PEN, 0), (BTN_TOOL_RUBBER, 1), (BTN_TOUCH, 1)]);
+    let mut mid = vec![];
+    for i in 0..6u64 {
+        let (pen, rub) = if i % 2 == 0 { (1, 0) } else { (0, 1) };
+        mid.extend(frame(&mut e, &[(EV_KEY, BTN_TOOL_PEN, pen), (EV_KEY, BTN_TOOL_RUBBER, rub), (EV_ABS, ABS_X, 110 + i as i32)], 50 + i * 100));
+    }
+    assert!(tool_keys(&mid).is_empty(), "no tool change while touching, however long the flicker lasts");
+    assert!(e.pen().rubber);
+}
+
+// ---- side double-click (Joe 2026-12-14: double-click the side button to go in or out of click vs scroll)
+
+fn side_click(e: &mut Engine, t: u64) -> Vec<Out> {
+    let mut out = frame(e, &[(EV_KEY, BTN_STYLUS, 1)], t);
+    out.extend(frame(e, &[(EV_KEY, BTN_STYLUS, 0)], t + 100));
+    out
+}
+
+#[test]
+fn side_double_click_in_hover_toggles_click_and_scroll_and_clicks_nothing() {
+    let mut e = Engine::new(Config::default(), G, 0);
+    assert_eq!(e.mode(), "click");
+    hover(&mut e, 100, 100);
+    let mut out = side_click(&mut e, 1000);
+    out.extend(side_click(&mut e, 1300));
+    assert!(matches!(out.iter().find(|o| matches!(o, Out::ModeChanged { .. })), Some(Out::ModeChanged { to, reason: "side_double", .. }) if to == "scroll"));
+    out.extend(e.tick(3000));
+    assert!(stylus_keys(&out).iter().all(|(c, _)| *c != BTN_STYLUS), "the two clicks are swallowed, no context menu");
+    let mut back = side_click(&mut e, 5000);
+    back.extend(side_click(&mut e, 5250));
+    assert_eq!(e.mode(), "click");
+    assert!(stylus_keys(&back).iter().all(|(c, _)| *c != BTN_STYLUS));
+}
+
+#[test]
+fn a_single_hover_click_is_delivered_once_the_double_click_window_closes() {
+    let mut e = Engine::new(Config::default(), G, 0);
+    hover(&mut e, 100, 100);
+    let out = side_click(&mut e, 1000);
+    assert!(stylus_keys(&out).is_empty(), "held back while a second click could still come");
+    assert!(e.wants_fast_tick());
+    assert!(e.tick(1300).is_empty());
+    assert_eq!(stylus_keys(&e.tick(1520)), vec![(BTN_STYLUS, 1), (BTN_STYLUS, 0)]);
+    assert_eq!(e.mode(), "click");
+}
+
+#[test]
+fn click_mode_side_plus_contact_is_a_plain_right_click_with_no_delay() {
+    let mut e = Engine::new(Config::default(), G, 0);
+    hover(&mut e, 100, 100);
+    assert!(stylus_keys(&frame(&mut e, &[(EV_KEY, BTN_STYLUS, 1)], 1000)).is_empty());
+    let down = frame(&mut e, &[(EV_KEY, BTN_TOUCH, 1)], 1200);
+    assert_eq!(stylus_keys(&down), vec![(BTN_STYLUS, 1), (BTN_TOUCH, 1)]);
+    let mv = frame(&mut e, &[(EV_ABS, ABS_Y, 400)], 1250);
+    assert_eq!(wheel_sum(&mv), (0, 0, false), "click mode never scrolls");
+    frame(&mut e, &[(EV_KEY, BTN_TOUCH, 0)], 1300);
+    assert_eq!(stylus_keys(&frame(&mut e, &[(EV_KEY, BTN_STYLUS, 0)], 1350)), vec![(BTN_STYLUS, 0)]);
+}
+
+#[test]
+fn slow_side_presses_are_two_clicks_not_a_double() {
+    let mut e = Engine::new(Config::default(), G, 0);
+    hover(&mut e, 100, 100);
+    let mut out = frame(&mut e, &[(EV_KEY, BTN_STYLUS, 1)], 1000);
+    out.extend(frame(&mut e, &[(EV_KEY, BTN_STYLUS, 0)], 1800)); // 800 ms press: a deliberate click
+    assert_eq!(stylus_keys(&out), vec![(BTN_STYLUS, 1), (BTN_STYLUS, 0)]);
+    assert_eq!(e.mode(), "click");
 }

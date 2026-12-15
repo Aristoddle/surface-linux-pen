@@ -32,13 +32,23 @@ CHECKS = [
     ("light", "Draw a light line"),
     ("hard", "Draw a line pressing hard"),
     ("eraser", "Flip the pen and erase a line"),
-    ("side_tap", "Hold the side button and tap"),
-    ("scroll", "Hold the side button and drag: the canvas follows"),
-    ("top_single", "Click the top button once"),
+    ("side_tap", "Hold the side button and tap (right click)"),
+    ("side_double", "Hovering, double-click the side button: Scroll mode"),
+    ("scroll", "In Scroll mode, hold side and drag: the canvas follows"),
     ("top_double", "Double-click the top button: Zoom mode"),
     ("zoom", "In Zoom mode, hold side and drag up or down"),
-    ("top_hold", "Hold the top button: back to Ink"),
+    ("top_hold", "Hold the top button: back to Click"),
 ]
+
+LOG_DIR = os.path.expanduser("~/.local/state/facet")
+os.makedirs(LOG_DIR, exist_ok=True)
+LOG = open(os.path.join(LOG_DIR, time.strftime("playground-%Y%m%d-%H%M%S.jsonl")), "w", buffering=1)
+
+
+def log(kind, **kw):
+    """One timeline for what the pen service reported (live) and what this window received (gtk)."""
+    kw.update(t_ms=int(time.time() * 1000), k=kind)
+    LOG.write(json.dumps(kw) + "\n")
 
 
 class S:
@@ -133,16 +143,17 @@ def draw_canvas(_area, cr, w, h):
     cr.restore()
     if not S.strokes and not S.cur:
         text(cr, "Draw here", w / 2, h / 2 - 34, 54, TEXT, bold=True, alpha=0.9, align="center")
-        text(cr, "Hold the side button and drag to move the canvas.", w / 2, h / 2 + 22, 27, TEXT2, align="center")
-        text(cr, "Double-click the top button for Zoom, then side + drag.", w / 2, h / 2 + 62, 27, TEXT2, align="center")
+        text(cr, "Double-click the side button (pen hovering) to switch Click and Scroll.", w / 2, h / 2 + 22, 27, TEXT2, align="center")
+        text(cr, "In Scroll, hold side and drag. Top double-click is Zoom.", w / 2, h / 2 + 62, 27, TEXT2, align="center")
     # mode + zoom readout
-    zoommode = S.live.get("mode") == "zoom"
-    label = f"{'ZOOM' if zoommode else 'INK'}   {round(z * 100)}%"
+    mode = S.live.get("mode", "")
+    zoommode = mode in ("zoom", "scroll")
+    label = f"{mode.upper() or 'PEN SERVICE OFF'}   {round(z * 100)}%"
     cr.select_font_face("Cantarell", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
     cr.set_font_size(24)
     tw = cr.text_extents(label).width
     rrect(cr, 24, h - 72, tw + 44, 48, 24)
-    cr.set_source_rgba(*rgb(AMBER if zoommode else ELEV, 0.95))
+    cr.set_source_rgba(*rgb(AMBER if mode == 'zoom' else ACCENT if mode == 'scroll' else ELEV, 0.95))
     cr.fill()
     text(cr, label, 46, h - 39, 24, CANVAS if zoommode else TEXT, bold=True)
 
@@ -257,6 +268,7 @@ def world(x, y):
 
 def erase_at(x, y):
     wx, wy = world(x, y)
+    S.erase_moves = getattr(S, "erase_moves", 0) + 1
     r2 = (20 / S.zoom) ** 2
     before = len(S.strokes)
     S.strokes = [s for s in S.strokes if not any((px - wx) ** 2 + (py - wy) ** 2 < r2 for px, py, _ in s["pts"])]
@@ -264,9 +276,10 @@ def erase_at(x, y):
         tick("eraser")
 
 
-def stroke_begin(x, y, p):
+def stroke_begin(x, y, p, src="pen"):
     wx, wy = world(x, y)
     S.cur = {"pts": [(wx, wy, p)], "maxp": p}
+    log("gtk_stroke_begin", src=src, x=round(x), y=round(y), p=round(p, 3), live_eraser=S.live.get("eraser"), live_side=S.live.get("side"))
 
 
 def stroke_add(x, y, p):
@@ -282,6 +295,7 @@ def stroke_end():
     if S.cur:
         if len(S.cur["pts"]) > 4 and S.cur["maxp"] < 0.33:
             tick("light")
+        log("gtk_stroke_end", n=len(S.cur["pts"]), maxp=round(S.cur["maxp"], 3), live_eraser=S.live.get("eraser"))
         S.strokes.append(S.cur)
         S.cur = None
 
@@ -289,14 +303,17 @@ def stroke_end():
 def on_live(msg):
     prev = S.live
     S.live = msg
+    if any(msg.get(k) != prev.get(k) for k in ("in_range", "touching", "eraser", "side", "mode", "top_seq")):
+        log("live", **{k: msg.get(k) for k in ("in_range", "touching", "eraser", "side", "mode", "last_top", "top_seq", "pressure", "x", "y")}, src_t_ms=msg.get("t_ms"))
+    if msg.get("mode") != prev.get("mode"):
+        if msg.get("mode") == "scroll":
+            tick("side_double")
     if msg["in_range"]:
         tick("hover")
     if msg["top_seq"] != prev.get("top_seq", 0) and msg.get("last_top"):
         g = msg["last_top"]
         S.top_pulse = (time.time(), {"top_single": "click", "top_double": "double-click", "top_hold": "hold"}.get(g, g))
-        if g == "top_single":
-            tick("top_single")
-        elif g == "top_double" and msg["mode"] == "zoom":
+        if g == "top_double" and msg["mode"] == "zoom":
             tick("top_double")
         elif g == "top_hold" and prev.get("mode") == "zoom" and msg["mode"] != "zoom":
             tick("top_hold")
@@ -372,14 +389,22 @@ def build(app):
         return max(0.02, min(1.0, p)) if ok else 0.5
 
     def s_down(g, x, y):
-        erase_at(x, y) if tool_is_eraser(g) else stroke_begin(x, y, pressure(g))
+        er = tool_is_eraser(g)
+        log("gtk_down", tool="eraser" if er else "pen", x=round(x), y=round(y), live_eraser=S.live.get("eraser"), live_touching=S.live.get("touching"))
+        erase_at(x, y) if er else stroke_begin(x, y, pressure(g))
         S.canvas.queue_draw()
 
     def s_motion(g, x, y):
-        erase_at(x, y) if tool_is_eraser(g) else stroke_add(x, y, pressure(g))
+        er = tool_is_eraser(g)
+        if er and S.cur:   # the tool changed under an open ink stroke: record it, it is the bug to chase
+            log("gtk_tool_changed_mid_stroke", to="eraser", n=len(S.cur["pts"]))
+            stroke_end()
+        erase_at(x, y) if er else (stroke_add(x, y, pressure(g)) if S.cur else stroke_begin(x, y, pressure(g), src="pen-motion"))
         S.canvas.queue_draw()
 
     def s_up(g, x, y):
+        log("gtk_up", tool="eraser" if tool_is_eraser(g) else "pen", erase_moves=getattr(S, "erase_moves", 0))
+        S.erase_moves = 0
         stroke_end()
         S.canvas.queue_draw()
 
@@ -397,7 +422,7 @@ def build(app):
     def d_begin(g, x, y):
         if not_pen(g):
             start[:] = [x, y]
-            stroke_begin(x, y, 0.4)
+            stroke_begin(x, y, 0.4, src="mouse")
 
     def d_update(g, dx, dy):
         if not_pen(g) and S.cur:
@@ -420,6 +445,8 @@ def build(app):
 
     def on_scroll(ctrl, dx, dy):
         S.scrolls += 1
+        if S.scrolls % 10 == 1:
+            log("gtk_scroll", dx=round(dx, 2), dy=round(dy, 2), ctrl=bool(ctrl.get_current_event_state() & Gdk.ModifierType.CONTROL_MASK), mode=S.live.get("mode"))
         if ctrl.get_current_event_state() & Gdk.ModifierType.CONTROL_MASK:
             f = math.exp(-dy * 0.18)
             nz = max(0.15, min(8.0, S.zoom * f))
@@ -433,7 +460,7 @@ def build(app):
         else:
             S.off[0] -= dx * PX_PER_DETENT
             S.off[1] -= dy * PX_PER_DETENT
-            if S.live.get("side"):
+            if S.live.get("side") and S.live.get("mode") == "scroll":
                 tick("scroll")
         S.canvas.queue_draw()
         return True
@@ -450,7 +477,7 @@ def build(app):
 def selftest(out):
     cw, ch = 1656, 1400
     S.service = True
-    S.live.update(in_range=True, touching=True, side=True, pressure=0.62, mode="zoom", last_top="top_double", top_seq=3)
+    S.live.update(in_range=True, touching=True, side=True, pressure=0.62, mode="scroll", last_top="top_double", top_seq=3)
     S.top_pulse = (time.time() - 0.3, "double-click")
     S.done.update({"hover", "light", "hard", "scroll"})
     S.off[:] = [220.0, 140.0]

@@ -42,6 +42,9 @@ pub struct Mode {
     pub label: Option<String>,
     #[serde(default)]
     pub side_drag: DragAction,
+    /// Two quick side-button clicks while hovering (the pen never touches the screen).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_double: Option<Trigger>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_single: Option<Trigger>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -126,7 +129,12 @@ impl Config {
             return Err(ConfigError::MissingDefaultMode(self.default_mode.clone()));
         }
         for (name, m) in &self.modes {
-            for (gesture, t) in [("top_single", &m.top_single), ("top_double", &m.top_double), ("top_hold", &m.top_hold)] {
+            for (gesture, t) in [
+                ("side_double", &m.side_double),
+                ("top_single", &m.top_single),
+                ("top_double", &m.top_double),
+                ("top_hold", &m.top_hold),
+            ] {
                 if let Some(Trigger { goto: Some(target) }) = t {
                     if !self.modes.contains_key(target) {
                         return Err(ConfigError::UnknownGoto { mode: name.clone(), gesture, target: target.clone() });
@@ -150,7 +158,8 @@ impl Config {
 }
 
 impl Default for Config {
-    /// Joe's mapping (2026-12-14): side+drag scrolls; top double-click toggles a sticky Zoom mode where side+drag zooms.
+    /// Joe's mapping (2026-12-14): the side button is a plain click until you double-click it (in hover), which
+    /// switches to Scroll (side + drag scrolls); double-click again to go back. Top double-click toggles Zoom.
     fn default() -> Self {
         Config::parse(DEFAULT_TOML).expect("built-in default config is valid")
     }
@@ -158,7 +167,7 @@ impl Default for Config {
 
 pub const DEFAULT_TOML: &str = r#"
 version = 1
-default_mode = "ink"
+default_mode = "click"
 
 [tuning]
 scroll_mm_per_detent = 4.0
@@ -166,14 +175,22 @@ zoom_mm_per_detent = 8.0
 drag_threshold_mm = 1.5
 natural_scroll = true
 
-[modes.ink]
-label = "Ink"
-side_drag = "scroll"          # hold side + drag on the screen = scroll; side + tap (no drag) stays a right click
+[modes.click]
+label = "Click"
+side_drag = "passthrough"          # side button = right click, as the pen does by itself
+side_double = { goto = "scroll" }  # double-click the side button (pen hovering) to switch to Scroll
+top_double = { goto = "zoom" }
+
+[modes.scroll]
+label = "Scroll"
+side_drag = "scroll"               # hold side + drag on the screen = scroll; side + tap is still a right click
+side_double = { goto = "click" }
 top_double = { goto = "zoom" }
 
 [modes.zoom]
 label = "Zoom"
-side_drag = "zoom"            # hold side + drag up/down = zoom in/out
-top_double = { goto = "ink" }
-timeout_s = 30                # back to Ink after 30 s idle
+side_drag = "zoom"                 # hold side + drag up/down = zoom in/out
+side_double = { goto = "click" }
+top_double = { goto = "click" }
+timeout_s = 30                     # back to Click after 30 s idle
 "#;

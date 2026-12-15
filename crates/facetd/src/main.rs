@@ -368,7 +368,8 @@ fn main() {
     log(format!("started ({}), config {}", if grab { "grab" } else { "observe" }, a.config.display()));
 
     loop {
-        let msg = rx.recv_timeout(Duration::from_millis(250));
+        // A pending hover click or tool change needs the clock: tick fast only while one is waiting.
+        let msg = rx.recv_timeout(Duration::from_millis(if engine.wants_fast_tick() { 15 } else { 250 }));
         let t = now_ms();
         let mut outs: Vec<Out> = vec![];
         let mut live_force = false;
