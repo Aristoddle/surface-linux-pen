@@ -4,8 +4,45 @@ use crate::engine::*;
 // IPTS stylus on the Surface Laptop 1 reports roughly 10 units per 0.1 mm; any fixed value works for the logic.
 const G: Geometry = Geometry { x_units_per_mm: 10.0, y_units_per_mm: 10.0 };
 
+/// The first mapping (side+drag scrolls by default, no side double-click): the older tests exercise it.
+const SCROLL_FIRST: &str = r#"
+version = 1
+default_mode = "ink"
+[modes.ink]
+side_drag = "scroll"
+top_double = { goto = "zoom" }
+[modes.zoom]
+side_drag = "zoom"
+top_double = { goto = "ink" }
+timeout_s = 30
+"#;
+
+/// The side-double-click mapping (Click <-> Scroll, top double = Zoom with eraser zoom): kept as a supported config.
+const SIDE_DOUBLE: &str = r#"
+version = 1
+default_mode = "click"
+[modes.click]
+side_drag = "passthrough"
+side_double = { goto = "scroll" }
+top_double = { goto = "zoom" }
+[modes.scroll]
+side_drag = "scroll"
+side_double = { goto = "click" }
+top_double = { goto = "zoom" }
+[modes.zoom]
+side_drag = "zoom"
+eraser_drag = "zoom"
+side_double = { goto = "click" }
+top_double = { goto = "click" }
+timeout_s = 30
+"#;
+
+fn eng_sd() -> Engine {
+    Engine::new(Config::parse(SIDE_DOUBLE).unwrap(), G, 0)
+}
+
 fn eng() -> Engine {
-    Engine::new(Config::default(), G, 0)
+    Engine::new(Config::parse(SCROLL_FIRST).unwrap(), G, 0)
 }
 
 fn frame(e: &mut Engine, evs: &[(u16, u16, i32)], t: u64) -> Vec<Out> {
@@ -40,19 +77,25 @@ fn hover(e: &mut Engine, x: i32, y: i32) {
 #[test]
 fn default_config_is_joes_mapping() {
     let c = Config::default();
-    assert_eq!(c.default_mode, "ink");
-    assert_eq!(c.modes["ink"].side_drag, DragAction::Scroll);
-    assert_eq!(c.modes["zoom"].side_drag, DragAction::Zoom);
-    assert_eq!(c.modes["zoom"].timeout_s, Some(30));
+    assert_eq!(c.default_mode, "click");
+    assert_eq!(c.modes["click"].side_drag, DragAction::Passthrough);
+    assert_eq!(c.modes["click"].side_double, Some(Trigger { goto: Some("nav".into()), ..Default::default() }));
+    assert_eq!(c.modes["click"].top_double, Some(Trigger { open: Some("panel".into()), ..Default::default() }));
+    assert_eq!(c.modes["nav"].tip_drag, DragAction::Scroll);
+    assert_eq!(c.modes["nav"].side_drag, DragAction::Zoom);
+    assert_eq!(c.modes["nav"].eraser_drag, DragAction::Zoom);
+    assert_eq!(c.modes["nav"].timeout_s, None, "a full mode switch stays until you leave it");
     // round-trips through TOML unchanged (the app writes what facetd reads)
     assert_eq!(Config::parse(&c.to_toml()).unwrap(), c);
 }
 
 #[test]
 fn config_rejects_unknown_goto_and_unknown_keys() {
-    let bad = DEFAULT_TOML.replace("goto = \"zoom\"", "goto = \"zom\"");
+    let bad = DEFAULT_TOML.replace("side_double = { goto = \"nav\" }", "side_double = { goto = \"nva\" }");
     assert!(matches!(Config::parse(&bad), Err(ConfigError::UnknownGoto { .. })));
-    let typo = DEFAULT_TOML.replace("side_drag = \"scroll\"", "side_drga = \"scroll\"");
+    let typo = DEFAULT_TOML.replace("side_drag = \"zoom\"", "side_drga = \"zoom\"");
+    assert_ne!(typo, DEFAULT_TOML);
+    assert_ne!(bad, DEFAULT_TOML);
     assert!(matches!(Config::parse(&typo), Err(ConfigError::Toml(_))));
 }
 
@@ -155,4 +198,322 @@ fn eraser_is_never_hijacked() {
     frame(&mut e, &[(EV_KEY, BTN_TOOL_RUBBER, 1), (EV_ABS, ABS_X, 1), (EV_ABS, ABS_Y, 1)], 1);
     let out = frame(&mut e, &[(EV_KEY, BTN_STYLUS, 1), (EV_KEY, BTN_TOUCH, 1)], 2);
     assert_eq!(stylus_keys(&out), vec![(BTN_STYLUS, 1), (BTN_TOUCH, 1)]);
+}
+
+// ---- tool settling (measured flicker: pen/eraser bit flips ~45 ms apart in hover)
+
+fn tool_keys(out: &[Out]) -> Vec<(u16, i32)> {
+    stylus_keys(out).into_iter().filter(|(c, _)| *c == BTN_TOOL_PEN || *c == BTN_TOOL_RUBBER).collect()
+}
+
+#[test]
+fn hover_tool_flicker_never_reaches_the_desktop() {
+    let mut e = eng();
+    let mut all = frame(&mut e, &[(EV_KEY, BTN_TOOL_PEN, 1), (EV_ABS, ABS_X, 100), (EV_ABS, ABS_Y, 100)], 0);
+    for i in 0..10u64 {
+        let (pen, rub) = if i % 2 == 0 { (0, 1) } else { (1, 0) };
+        all.extend(frame(&mut e, &[(EV_KEY, BTN_TOOL_PEN, pen), (EV_KEY, BTN_TOOL_RUBBER, rub)], 10 + i * 45));
+        all.extend(e.tick(10 + i * 45 + 20));
+    }
+    assert_eq!(tool_keys(&all), vec![(BTN_TOOL_PEN, 1)], "one proximity-in, no flicker");
+    assert!(!e.pen().rubber);
+}
+
+#[test]
+fn a_real_flip_to_the_eraser_settles_after_80ms_and_prox_out_after_120ms() {
+    let mut e = eng();
+    let mut all = frame(&mut e, &[(EV_KEY, BTN_TOOL_PEN, 1), (EV_ABS, ABS_X, 100), (EV_ABS, ABS_Y, 100)], 0);
+    all.extend(frame(&mut e, &[(EV_KEY, BTN_TOOL_PEN, 0), (EV_KEY, BTN_TOOL_RUBBER, 1)], 10));
+    all.extend(e.tick(60));
+    assert_eq!(tool_keys(&all), vec![(BTN_TOOL_PEN, 1)], "not yet");
+    all.extend(e.tick(95));
+    assert_eq!(tool_keys(&all), vec![(BTN_TOOL_PEN, 1), (BTN_TOOL_PEN, 0), (BTN_TOOL_RUBBER, 1)]);
+    assert!(e.pen().rubber);
+    let mut out = frame(&mut e, &[(EV_KEY, BTN_TOOL_RUBBER, 0)], 200);
+    out.extend(e.tick(300));
+    assert!(tool_keys(&out).is_empty(), "proximity-out held for 120 ms");
+    out.extend(e.tick(325));
+    assert_eq!(tool_keys(&out), vec![(BTN_TOOL_RUBBER, 0)]);
+    assert!(!e.pen().in_range);
+}
+
+#[test]
+fn the_tool_is_frozen_for_the_whole_contact_and_latched_at_touch() {
+    let mut e = eng();
+    frame(&mut e, &[(EV_KEY, BTN_TOOL_PEN, 1), (EV_ABS, ABS_X, 100), (EV_ABS, ABS_Y, 100)], 0);
+    // flicker says "pen" but the eraser end lands: the contact is an eraser contact from its first frame
+    let down = frame(&mut e, &[(EV_KEY, BTN_TOOL_PEN, 0), (EV_KEY, BTN_TOOL_RUBBER, 1), (EV_KEY, BTN_TOUCH, 1)], 5);
+    assert_eq!(stylus_keys(&down), vec![(BTN_TOOL_PEN, 0), (BTN_TOOL_RUBBER, 1), (BTN_TOUCH, 1)]);
+    let mut mid = vec![];
+    for i in 0..6u64 {
+        let (pen, rub) = if i % 2 == 0 { (1, 0) } else { (0, 1) };
+        mid.extend(frame(&mut e, &[(EV_KEY, BTN_TOOL_PEN, pen), (EV_KEY, BTN_TOOL_RUBBER, rub), (EV_ABS, ABS_X, 110 + i as i32)], 50 + i * 100));
+    }
+    assert!(tool_keys(&mid).is_empty(), "no tool change while touching, however long the flicker lasts");
+    assert!(e.pen().rubber);
+}
+
+// ---- side double-click (Joe 2026-12-14: double-click the side button to go in or out of click vs scroll)
+
+fn side_click(e: &mut Engine, t: u64) -> Vec<Out> {
+    let mut out = frame(e, &[(EV_KEY, BTN_STYLUS, 1)], t);
+    out.extend(frame(e, &[(EV_KEY, BTN_STYLUS, 0)], t + 100));
+    out
+}
+
+#[test]
+fn side_double_click_in_hover_cycles_click_scroll_draw_and_clicks_nothing() {
+    let mut e = eng_sd();
+    assert_eq!(e.mode(), "click");
+    hover(&mut e, 100, 100);
+    let mut out = side_click(&mut e, 1000);
+    out.extend(side_click(&mut e, 1300));
+    assert!(matches!(out.iter().find(|o| matches!(o, Out::ModeChanged { .. })), Some(Out::ModeChanged { to, reason: "side_double", .. }) if to == "scroll"));
+    out.extend(e.tick(3000));
+    assert!(stylus_keys(&out).iter().all(|(c, _)| *c != BTN_STYLUS), "the two clicks are swallowed, no context menu");
+    let mut back = side_click(&mut e, 5000);
+    back.extend(side_click(&mut e, 5250));
+    assert_eq!(e.mode(), "click");
+    assert!(stylus_keys(&back).iter().all(|(c, _)| *c != BTN_STYLUS));
+}
+
+#[test]
+fn a_single_hover_click_is_delivered_once_the_double_click_window_closes() {
+    let mut e = eng_sd();
+    hover(&mut e, 100, 100);
+    let out = side_click(&mut e, 1000);
+    assert!(stylus_keys(&out).is_empty(), "held back while a second click could still come");
+    assert!(e.wants_fast_tick());
+    assert!(e.tick(1300).is_empty());
+    assert_eq!(stylus_keys(&e.tick(1520)), vec![(BTN_STYLUS, 1), (BTN_STYLUS, 0)]);
+    assert_eq!(e.mode(), "click");
+}
+
+#[test]
+fn click_mode_side_plus_contact_is_a_plain_right_click_with_no_delay() {
+    let mut e = eng_sd();
+    hover(&mut e, 100, 100);
+    assert!(stylus_keys(&frame(&mut e, &[(EV_KEY, BTN_STYLUS, 1)], 1000)).is_empty());
+    let down = frame(&mut e, &[(EV_KEY, BTN_TOUCH, 1)], 1200);
+    assert_eq!(stylus_keys(&down), vec![(BTN_STYLUS, 1), (BTN_TOUCH, 1)]);
+    let mv = frame(&mut e, &[(EV_ABS, ABS_Y, 400)], 1250);
+    assert_eq!(wheel_sum(&mv), (0, 0, false), "click mode never scrolls");
+    frame(&mut e, &[(EV_KEY, BTN_TOUCH, 0)], 1300);
+    assert_eq!(stylus_keys(&frame(&mut e, &[(EV_KEY, BTN_STYLUS, 0)], 1350)), vec![(BTN_STYLUS, 0)]);
+}
+
+#[test]
+fn slow_side_presses_are_two_clicks_not_a_double() {
+    let mut e = eng_sd();
+    hover(&mut e, 100, 100);
+    let mut out = frame(&mut e, &[(EV_KEY, BTN_STYLUS, 1)], 1000);
+    out.extend(frame(&mut e, &[(EV_KEY, BTN_STYLUS, 0)], 1800)); // 800 ms press: a deliberate click
+    assert_eq!(stylus_keys(&out), vec![(BTN_STYLUS, 1), (BTN_STYLUS, 0)]);
+    assert_eq!(e.mode(), "click");
+}
+
+// ---- eraser zoom (Joe 2026-12-14: push the eraser up or right to zoom big, down or left to zoom small)
+
+#[test]
+fn eraser_drag_zooms_on_both_axes_and_never_erases() {
+    let mut e = eng_sd();
+    e.on_top(Top::Double, 0);
+    assert_eq!(e.mode(), "zoom");
+    let mut all = frame(&mut e, &[(EV_KEY, BTN_TOOL_RUBBER, 1), (EV_ABS, ABS_X, 4000), (EV_ABS, ABS_Y, 4000)], 0);
+    all.extend(frame(&mut e, &[(EV_KEY, BTN_TOUCH, 1), (EV_ABS, ABS_PRESSURE, 900)], 10));
+    let up = frame(&mut e, &[(EV_ABS, ABS_Y, 4000 - (16.0 * G.y_units_per_mm) as i32)], 30);
+    let (v, _, ctrl) = wheel_sum(&up);
+    assert!(ctrl && v > 200 && v <= 240, "16 mm up = 2 zoom-in steps, got {v}");
+    assert!(matches!(up[0], Out::PointerTo { x: 4000, y: 4000 }), "aimed where the eraser landed");
+    let right = frame(&mut e, &[(EV_ABS, ABS_X, 4000 + (8.0 * G.x_units_per_mm) as i32)], 50);
+    assert!(wheel_sum(&right).0 > 100, "right also zooms in");
+    let down = frame(&mut e, &[(EV_ABS, ABS_Y, 4000 + (16.0 * G.y_units_per_mm) as i32)], 70);
+    assert!(wheel_sum(&down).0 < -400, "down zooms out");
+    all.extend(up);
+    all.extend(right);
+    all.extend(down);
+    all.extend(frame(&mut e, &[(EV_KEY, BTN_TOUCH, 0)], 90));
+    assert!(stylus_keys(&all).iter().all(|(c, _)| *c != BTN_TOUCH), "the desktop never sees an eraser contact");
+}
+
+#[test]
+fn outside_zoom_mode_the_eraser_erases() {
+    let mut e = eng_sd();
+    frame(&mut e, &[(EV_KEY, BTN_TOOL_RUBBER, 1), (EV_ABS, ABS_X, 100), (EV_ABS, ABS_Y, 100)], 0);
+    let down = frame(&mut e, &[(EV_KEY, BTN_TOUCH, 1)], 3200);
+    assert!(stylus_keys(&down).contains(&(BTN_TOUCH, 1)));
+    let mv = frame(&mut e, &[(EV_ABS, ABS_Y, 900)], 3250);
+    assert_eq!(wheel_sum(&mv), (0, 0, false));
+}
+
+// ---- tip feel (measured: lightest contact 0.16 of range, firm press 0.82)
+
+#[test]
+fn pressure_curve_stretches_the_usable_range_to_the_full_range() {
+    let t = Config::default().tuning;
+    assert_eq!(t.map_pressure(656, 4096), 1, "the lightest real contact is the bottom of the range, never zero");
+    assert_eq!(t.map_pressure(3277, 4096), 4096, "0.80 of raw is full pressure");
+    let mid = t.map_pressure(1966, 4096);
+    assert!((2040..=2056).contains(&mid), "halfway between floor and ceiling is half pressure, got {mid}");
+    let mut e = Engine::new(Config::default(), G, 0);
+    hover(&mut e, 100, 100);
+    let out = frame(&mut e, &[(EV_KEY, BTN_TOUCH, 1), (EV_ABS, ABS_PRESSURE, 1966)], 10);
+    let seen: Vec<i32> = out
+        .iter()
+        .flat_map(|o| match o {
+            Out::Stylus(f) => f.iter().filter(|r| r.kind == EV_ABS && r.code == ABS_PRESSURE).map(|r| r.value).collect(),
+            _ => vec![],
+        })
+        .collect();
+    assert_eq!(seen, vec![mid]);
+    assert_eq!(e.pen().pressure, mid);
+}
+
+// ---- Nav: one full mode switch (Joe 2026-12-14: "think about how photoshop does this")
+
+
+fn nav() -> Engine {
+    let mut e = Engine::new(Config::default(), G, 0);
+    hover(&mut e, 100, 100);
+    let mut out = side_click(&mut e, 10);
+    out.extend(side_click(&mut e, 260));
+    assert_eq!(e.mode(), "nav");
+    assert!(stylus_keys(&out).iter().all(|(c, _)| *c != BTN_STYLUS), "entering Nav clicks nothing");
+    e
+}
+
+#[test]
+fn nav_tip_drag_pans_and_the_desktop_never_sees_the_contact() {
+    let mut e = nav();
+    hover(&mut e, 4000, 4000);
+    let mut all = frame(&mut e, &[(EV_KEY, BTN_TOUCH, 1), (EV_ABS, ABS_PRESSURE, 900)], 10);
+    let mv = frame(&mut e, &[(EV_ABS, ABS_Y, 4000 + (20.0 * G.y_units_per_mm) as i32)], 30);
+    let (v, _, ctrl) = wheel_sum(&mv);
+    assert!(!ctrl && v > 560 && v <= 600, "20 mm down = 5 detents, content follows the pen; got {v}");
+    all.extend(mv);
+    let lift = frame(&mut e, &[(EV_KEY, BTN_TOUCH, 0), (EV_ABS, ABS_PRESSURE, 0)], 50);
+    assert!(lift.contains(&Out::DragEnd), "the drag's end is announced so a held Ctrl can be released");
+    all.extend(lift);
+    assert!(stylus_keys(&all).iter().all(|(c, _)| *c != BTN_TOUCH), "no click, no ink");
+}
+
+#[test]
+fn nav_never_clicks_tap_side_tap_and_hover_side_click_are_all_swallowed() {
+    let mut e = nav();
+    hover(&mut e, 100, 100);
+    let mut all = frame(&mut e, &[(EV_KEY, BTN_TOUCH, 1)], 10);
+    all.extend(frame(&mut e, &[(EV_KEY, BTN_TOUCH, 0)], 60)); // plain tap
+    all.extend(frame(&mut e, &[(EV_KEY, BTN_STYLUS, 1)], 200));
+    all.extend(frame(&mut e, &[(EV_KEY, BTN_STYLUS, 0)], 300)); // hover side click
+    all.extend(frame(&mut e, &[(EV_KEY, BTN_STYLUS, 1)], 500));
+    all.extend(frame(&mut e, &[(EV_KEY, BTN_TOUCH, 1)], 550));
+    all.extend(frame(&mut e, &[(EV_KEY, BTN_TOUCH, 0)], 600)); // side + tap
+    all.extend(frame(&mut e, &[(EV_KEY, BTN_STYLUS, 0)], 650));
+    all.extend(e.tick(2000));
+    assert!(stylus_keys(&all).iter().all(|(c, _)| *c != BTN_TOUCH && *c != BTN_STYLUS), "got {:?}", stylus_keys(&all));
+    assert_eq!(wheel_sum(&all), (0, 0, false));
+}
+
+#[test]
+fn nav_side_swipe_zooms_and_side_double_or_top_hold_returns_to_click() {
+    let mut e = nav();
+    hover(&mut e, 4000, 4000);
+    frame(&mut e, &[(EV_KEY, BTN_STYLUS, 1)], 1010);
+    frame(&mut e, &[(EV_KEY, BTN_TOUCH, 1)], 1020);
+    let up = frame(&mut e, &[(EV_ABS, ABS_Y, 4000 - (16.0 * G.y_units_per_mm) as i32)], 1040);
+    let (v, _, ctrl) = wheel_sum(&up);
+    assert!(ctrl && v > 200, "side + swipe up zooms in, got {v}");
+    frame(&mut e, &[(EV_KEY, BTN_TOUCH, 0)], 1060);
+    frame(&mut e, &[(EV_KEY, BTN_STYLUS, 0)], 1070);
+    let mut out = side_click(&mut e, 3000);
+    out.extend(side_click(&mut e, 3250));
+    assert_eq!(e.mode(), "click", "no pen flip needed to get back");
+    assert!(stylus_keys(&out).iter().all(|(c, _)| *c != BTN_STYLUS));
+    side_click(&mut e, 5000);
+    side_click(&mut e, 5250);
+    assert_eq!(e.mode(), "nav");
+    assert_eq!(
+        e.on_top(Top::Double, 7000),
+        vec![Out::Session { open: Some("panel".into()), run: None }],
+        "top double asks the session to open the panel; the mode does not change"
+    );
+    assert_eq!(e.mode(), "nav");
+}
+
+#[test]
+fn nav_pressing_side_mid_drag_turns_the_pan_into_a_zoom_and_back() {
+    let mut e = nav();
+    hover(&mut e, 4000, 4000);
+    frame(&mut e, &[(EV_KEY, BTN_TOUCH, 1)], 1010);
+    let step = (8.0 * G.y_units_per_mm) as i32;
+    let pan = frame(&mut e, &[(EV_ABS, ABS_Y, 4000 + step)], 1020);
+    let (v, _, ctrl) = wheel_sum(&pan);
+    assert!(!ctrl && v > 0, "starts as a pan");
+    frame(&mut e, &[(EV_KEY, BTN_STYLUS, 1)], 1030);
+    let zoom = frame(&mut e, &[(EV_ABS, ABS_Y, 4000)], 1040);
+    let (v, _, ctrl) = wheel_sum(&zoom);
+    assert!(ctrl && v > 100, "side pressed mid-drag: swiping up now zooms in, got {v} ctrl={ctrl}");
+    frame(&mut e, &[(EV_KEY, BTN_STYLUS, 0)], 1050);
+    let pan2 = frame(&mut e, &[(EV_ABS, ABS_Y, 4000 + step)], 1060);
+    let (v, _, ctrl) = wheel_sum(&pan2);
+    assert!(!ctrl && v > 0, "side released: a pan again");
+    let lift = frame(&mut e, &[(EV_KEY, BTN_TOUCH, 0)], 1070);
+    assert!(lift.contains(&Out::DragEnd));
+    let mut all = pan;
+    all.extend(zoom);
+    all.extend(pan2);
+    all.extend(lift);
+    all.extend(e.tick(3000));
+    assert!(stylus_keys(&all).iter().all(|(c, _)| *c != BTN_TOUCH && *c != BTN_STYLUS), "still nothing clicked");
+}
+
+#[test]
+fn click_mode_single_hover_side_click_is_a_right_click_after_the_double_click_window() {
+    let mut e = Engine::new(Config::default(), G, 0);
+    hover(&mut e, 100, 100);
+    assert!(stylus_keys(&side_click(&mut e, 1000)).is_empty());
+    assert_eq!(stylus_keys(&e.tick(1520)), vec![(BTN_STYLUS, 1), (BTN_STYLUS, 0)]);
+    // side + touching the screen is never delayed
+    frame(&mut e, &[(EV_KEY, BTN_STYLUS, 1)], 3000);
+    assert_eq!(stylus_keys(&frame(&mut e, &[(EV_KEY, BTN_TOUCH, 1)], 3100)), vec![(BTN_STYLUS, 1), (BTN_TOUCH, 1)]);
+}
+
+// ---- user bindings (Joe 2026-12-14: "allow users to map their own actions/macros/commands/keys")
+
+const BINDINGS: &str = r#"
+version = 1
+default_mode = "click"
+[modes.click]
+side_double = { goto = "nav", keys = "ctrl+shift+s" }
+top_single = { run = "notify-send hello" }
+top_hold = { keys = "Print" }
+[modes.nav]
+tip_drag = "scroll"
+side_double = { goto = "click" }
+"#;
+
+#[test]
+fn a_gesture_can_press_keys_run_a_command_and_switch_mode() {
+    let mut e = Engine::new(Config::parse(BINDINGS).unwrap(), G, 0);
+    assert_eq!(e.on_top(Top::Hold, 10), vec![Out::Chord(vec![99])], "Print");
+    assert_eq!(e.on_top(Top::Single, 20), vec![Out::Session { open: None, run: Some("notify-send hello".into()) }]);
+    hover(&mut e, 100, 100);
+    side_click(&mut e, 1000);
+    let out = side_click(&mut e, 1250);
+    assert_eq!(out[0], Out::Chord(vec![29, 42, 31]), "ctrl+shift+s, in press order");
+    assert_eq!(e.mode(), "nav");
+    // In a mode where HOLD is unbound it is still the way home.
+    e.on_top(Top::Hold, 3000);
+    assert_eq!(e.mode(), "click");
+}
+
+#[test]
+fn key_names_parse_and_bad_ones_are_rejected_with_the_offending_part() {
+    use crate::keys::parse_chord;
+    assert_eq!(parse_chord("Ctrl+Alt+Delete").unwrap(), vec![29, 56, 111]);
+    assert_eq!(parse_chord("super+F5").unwrap(), vec![125, 63]);
+    assert_eq!(parse_chord("F20").unwrap(), vec![190]);
+    assert_eq!(parse_chord("ctrl+nope"), Err("nope".to_string()));
+    let bad = BINDINGS.replace("\"Print\"", "\"Prnt\"");
+    assert!(matches!(Config::parse(&bad), Err(ConfigError::BadKeys { part, .. }) if part == "Prnt"));
 }

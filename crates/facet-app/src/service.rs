@@ -44,8 +44,8 @@ impl Service {
     pub fn not_running_detail(&self, path: &Path) -> Option<String> {
         match self {
             Service::Live { .. } => None,
-            Service::Missing => Some(format!("No status file at {}.", path.display())),
-            Service::Unreadable(e) => Some(format!("{} is not readable as a status snapshot: {e}", path.display())),
+            Service::Missing => Some(format!("No status file at {}.", crate::paths::shown(path))),
+            Service::Unreadable(e) => Some(format!("{} is not readable as a status snapshot: {e}", crate::paths::shown(path))),
             Service::Stale { age_ms, .. } => Some(format!("Last status update was {} ago. Values below are last known.", human_age(*age_ms))),
         }
     }
@@ -88,7 +88,7 @@ pub fn version_note(s: &Status) -> Option<String> {
 /// Set when the service is reading a different config file than the one this app edits.
 pub fn config_path_note(s: &Status, editing: &Path) -> Option<String> {
     (!s.config_path.is_empty() && Path::new(&s.config_path) != editing)
-        .then(|| format!("The service reads {}, but this app is editing {}.", s.config_path, editing.display()))
+        .then(|| format!("The service reads {}, but this app is editing {}.", crate::paths::shown(Path::new(&s.config_path)), crate::paths::shown(editing)))
 }
 
 pub fn gesture_title(key: &str) -> &str {
@@ -96,6 +96,7 @@ pub fn gesture_title(key: &str) -> &str {
         "top_single" => "Single click",
         "top_double" => "Double click",
         "top_hold" => "Hold",
+        "side_double" => "Side double-click",
         other => other,
     }
 }
@@ -129,7 +130,8 @@ mod tests {
         let s = classify(Ok(Some(HEALTHY)), NOW);
         assert!(s.running());
         let st = s.status().unwrap();
-        assert_eq!((st.mode.as_str(), st.mode_label.as_str()), ("zoom", "Zoom"));
+        assert_eq!((st.mode.as_str(), st.mode_label.as_str()), ("nav", "Nav"));
+        assert_ne!(st.mode, st.default_mode);
         assert!(st.stylus.grabbed && st.top_button.grabbed);
         assert_eq!(st.last_top.as_deref(), Some("top_double"));
         assert_eq!(st.config_error, None);
@@ -141,7 +143,8 @@ mod tests {
         let s = classify(Ok(Some(STALE)), NOW);
         assert!(!s.running());
         assert!(matches!(s, Service::Stale { age_ms, .. } if age_ms > STALE_AFTER_MS));
-        assert_eq!(s.status().unwrap().mode, "ink");
+        let st = s.status().unwrap();
+        assert_eq!(st.mode, st.default_mode);
         assert!(s.not_running_detail(Path::new("/run/facet/status.json")).unwrap().contains("ago"));
     }
 
@@ -149,7 +152,7 @@ mod tests {
     fn config_error_fixture_carries_the_error_while_live() {
         let s = classify(Ok(Some(CONFIG_ERROR)), NOW);
         assert!(s.running());
-        assert!(s.status().unwrap().config_error.as_deref().unwrap().contains("names no mode"));
+        assert!(s.status().unwrap().config_error.as_deref().unwrap().contains("is not a key"));
     }
 
     #[test]
@@ -175,7 +178,7 @@ mod tests {
     #[test]
     fn notes() {
         let mut st = classify(Ok(Some(HEALTHY)), NOW).status().unwrap().clone();
-        assert_eq!(config_path_note(&st, Path::new("/home/joe/.config/facet/facet.toml")), None);
+        assert_eq!(config_path_note(&st, Path::new("/home/user/.config/facet/facet.toml")), None);
         assert!(config_path_note(&st, Path::new("/tmp/other.toml")).is_some());
         st.version = 2;
         assert!(version_note(&st).is_some());
@@ -184,7 +187,7 @@ mod tests {
         assert_eq!(gesture_title("top_hold"), "Hold");
     }
 
-    /// The files the Surface bot captured from the running service must stay readable through the contract.
+    /// The files captured from the running service on real hardware must stay readable through the contract.
     #[test]
     fn live_surface_fixtures_parse_through_facet_core() {
         let status = facet_core::Status::from_json(include_str!("../fixtures/status.json")).expect("live status.json parses");

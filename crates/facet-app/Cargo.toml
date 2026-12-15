@@ -11,7 +11,6 @@ path = "src/main.rs"
 
 [dependencies]
 facet-core = { path = "../facet-core" }
-# Same eframe line as Koma's Linux shell (lanzone-reader/shells/linux).
 eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 # PNG encoding for the screenshot hook; WebP decoding for the Trainer clips.
 image = { version = "0.25", default-features = false, features = ["png", "webp"] }

@@ -39,6 +39,20 @@ pub fn window_size(env: impl Fn(&str) -> Option<String>) -> Option<[f32; 2]> {
     (w >= 320.0 && h >= 240.0 && w <= 8000.0 && h <= 8000.0).then_some([w, h])
 }
 
+/// A path as shown to the user: the home directory is written `~`.
+pub fn display(path: &std::path::Path, home: Option<&str>) -> String {
+    match home.filter(|h| !h.is_empty() && *h != "/").and_then(|h| path.strip_prefix(h).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
+/// `display` with this process's home directory.
+pub fn shown(path: &std::path::Path) -> String {
+    display(path, os_env("HOME").as_deref())
+}
+
 pub fn os_env(key: &str) -> Option<String> {
     std::env::var(key).ok()
 }
@@ -52,11 +66,23 @@ mod tests {
     }
 
     #[test]
+    fn paths_under_home_are_shown_with_a_tilde() {
+        use std::path::Path;
+        assert_eq!(display(Path::new("/home/user/.config/facet/facet.toml"), Some("/home/user")), "~/.config/facet/facet.toml");
+        assert_eq!(display(Path::new("/home/user"), Some("/home/user")), "~");
+        assert_eq!(display(Path::new("/home/username/x"), Some("/home/user")), "/home/username/x", "a prefix of a name is not the home");
+        assert_eq!(display(Path::new("/run/facet/status.json"), Some("/home/user")), "/run/facet/status.json");
+        assert_eq!(display(Path::new("/etc/x"), None), "/etc/x");
+        assert_eq!(display(Path::new("/etc/x"), Some("")), "/etc/x");
+        assert_eq!(display(Path::new("/etc/x"), Some("/")), "/etc/x");
+    }
+
+    #[test]
     fn defaults_and_overrides() {
         assert_eq!(status_path(env(&[])), PathBuf::from("/run/facet/status.json"));
         assert_eq!(status_path(env(&[("FACET_STATUS", "/tmp/s.json")])), PathBuf::from("/tmp/s.json"));
-        assert_eq!(config_path(env(&[("HOME", "/home/joe")])), PathBuf::from("/home/joe/.config/facet/facet.toml"));
-        assert_eq!(config_path(env(&[("HOME", "/home/joe"), ("FACET_CONFIG", "/tmp/f.toml")])), PathBuf::from("/tmp/f.toml"));
+        assert_eq!(config_path(env(&[("HOME", "/home/user")])), PathBuf::from("/home/user/.config/facet/facet.toml"));
+        assert_eq!(config_path(env(&[("HOME", "/home/user"), ("FACET_CONFIG", "/tmp/f.toml")])), PathBuf::from("/tmp/f.toml"));
         // an empty override is no override
         assert_eq!(status_path(env(&[("FACET_STATUS", "")])), PathBuf::from("/run/facet/status.json"));
     }

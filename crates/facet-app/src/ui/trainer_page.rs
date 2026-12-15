@@ -4,17 +4,14 @@
 
 use super::*;
 use crate::clip;
-use crate::live::{self, Feed};
-use crate::trainer::{Outcome, Phase, Session, Step};
+use crate::live::Feed;
+use crate::trainer::{Names, Outcome, Phase, Session, Step};
 use eframe::egui::{pos2, vec2, Align2, Rect, StrokeKind};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 /// Below this page width the clip sits above the text instead of beside it.
 const SIDE_BY_SIDE: f32 = 1040.0;
 
 pub(super) struct Trainer {
-    live: live::Handle,
     /// Number of the next feed line to take.
     cursor: u64,
     session: Session,
@@ -27,22 +24,12 @@ pub(super) struct Trainer {
     pin_frame: Option<usize>,
     /// The page was hidden: what the pen did meanwhile must not count.
     away: bool,
-    /// Shared with the feed's wake callback: pen movement repaints the window only while this page shows.
-    visible: Arc<AtomicBool>,
     /// The feed connection the session's knowledge comes from (`live::Snapshot::connections`).
     connection: u64,
 }
 
 impl Trainer {
-    pub(super) fn from_env(env: impl Fn(&str) -> Option<String>, is_shot: bool, ctx: &egui::Context) -> Trainer {
-        let wake = ctx.clone();
-        let visible = Arc::new(AtomicBool::new(true));
-        let shown = visible.clone();
-        let live = live::Handle::spawn(live::source(&env), move || {
-            if shown.load(Ordering::Relaxed) {
-                wake.request_repaint();
-            }
-        });
+    pub(super) fn from_env(env: impl Fn(&str) -> Option<String>, is_shot: bool) -> Trainer {
         let mut session = Session::new();
         // Development and screenshots: FACET_TRAINER_STEP=<step key> opens at that step.
         if let Some(step) = env("FACET_TRAINER_STEP").and_then(|k| Step::from_key(&k)) {
@@ -50,7 +37,7 @@ impl Trainer {
         }
         let auto_skip = if is_shot { env("FACET_SHOT_SKIP").map(|v| v.split(',').filter_map(Step::from_key).collect()).unwrap_or_default() } else { Vec::new() };
         let pin_frame = if is_shot { env("FACET_CLIP_FRAME").and_then(|v| v.trim().parse().ok()) } else { None };
-        Trainer { live, cursor: 0, session, player: None, epoch: Instant::now(), auto_skip, pin_frame, away: false, visible, connection: 0 }
+        Trainer { cursor: 0, session, player: None, epoch: Instant::now(), auto_skip, pin_frame, away: false, connection: 0 }
     }
 
     /// Screenshots: the clip that is showing has every frame decoded (or there is none, or it failed).
@@ -66,14 +53,14 @@ impl Trainer {
     pub(super) fn hide(&mut self) {
         self.player = None;
         self.away = true;
-        self.visible.store(false, Ordering::Relaxed);
     }
 
-    /// Feed the session and keep the right clip loaded. Called once per frame while the page shows.
-    fn advance(&mut self, ctx: &egui::Context, snap: &live::Snapshot) {
+    /// Feed the session and keep the right clip loaded. Called once per frame while the page shows. `home` is
+    /// the default mode's name.
+    fn advance(&mut self, ctx: &egui::Context, feed: &live::Handle, snap: &live::Snapshot, home: &str) {
         let now = self.now_ms();
-        self.visible.store(true, Ordering::Relaxed);
-        let new = self.live.take_new(&mut self.cursor);
+        self.session.set_home(Some(home));
+        let new = feed.take_new(&mut self.cursor);
         let broken = matches!(snap.feed, Feed::Unavailable(_) | Feed::Connecting);
         let fresh = snap.connections != self.connection;
         self.connection = snap.connections;
@@ -96,10 +83,10 @@ impl Trainer {
             }
         }
         match self.session.current() {
-            Some(step) if self.player.as_ref().is_none_or(|p| p.name() != step.key()) => {
+            Some(step) if self.player.as_ref().is_none_or(|p| p.name() != step.clip()) => {
                 // Replacing the player drops the previous clip's frames and stops its decoder.
                 let wake = ctx.clone();
-                self.player = Some(clip::Player::start(step.key(), self.pin_frame, move || wake.request_repaint()));
+                self.player = Some(clip::Player::start(step.clip(), self.pin_frame, move || wake.request_repaint()));
             }
             Some(_) => {}
             None => self.player = None,
@@ -111,10 +98,14 @@ impl App {
     pub(super) fn trainer_page(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let is_shot = self.shot.is_some();
-        let t = self.trainer.get_or_insert_with(|| Trainer::from_env(paths::os_env, is_shot, &ctx));
-        let snap = t.live.snapshot();
-        t.advance(&ctx, &snap);
-        let source = t.live.source().clone();
+        // What the service runs is the file on disk; before the first Save that is the built-in default.
+        let config = self.model.saved().cloned().unwrap_or_default();
+        let names = Names::from_config(&config);
+        let label = |name: &str| config.modes.get(name).and_then(|m| m.label.clone()).filter(|l| !l.is_empty()).unwrap_or_else(|| name.to_string());
+        let t = self.trainer.get_or_insert_with(|| Trainer::from_env(paths::os_env, is_shot));
+        let snap = self.live.snapshot();
+        t.advance(&ctx, &self.live, &snap, &config.default_mode);
+        let source = self.live.source().clone();
         let now = t.now_ms();
 
         feed_status(ui, &snap.feed, &source);
@@ -125,7 +116,7 @@ impl App {
             });
         }
         let Some(step) = t.session.current() else {
-            summary(ui, &mut t.session, now);
+            summary(ui, &mut t.session, &names, now);
             return;
         };
         let index = Step::ALL.iter().position(|s| *s == step).unwrap_or(0);
@@ -140,11 +131,17 @@ impl App {
         let wide = ui.available_width() >= SIDE_BY_SIDE;
         let clip_width = if wide { (ui.available_width() * 0.52).min(clip::SIZE[0] + 2.0 * SP_LG) } else { ui.available_width() };
         let body = |ui: &mut egui::Ui, t: &mut Trainer| {
-            ui.label(RichText::new(step.instruction()).size(SIZE_SECTION).color(TEXT));
+            ui.label(RichText::new(step.instruction(&names)).size(SIZE_SECTION).color(TEXT));
             ui.label(meta(if ticked { "Got it. The next step starts in a moment." } else { "Watch the clip, then do the same with your pen. The step ticks itself when the pen reports it." }));
+            for (color, hint) in hints(step, ticked, snap.latest.as_ref().filter(|_| matches!(snap.feed, Feed::Live | Feed::Replay { .. })), &config.default_mode, &names, t.session.session_request()) {
+                text_row(ui, |ui| {
+                    dot(ui, color);
+                    ui.label(meta(hint));
+                });
+            }
             // Side by side the buttons close the column; stacked they come first, so they stay on screen.
             if wide {
-                live_strip(ui, snap.latest.as_ref(), &snap.feed);
+                live_strip(ui, snap.latest.as_ref(), &snap.feed, &label);
             }
             ui.horizontal(|ui| {
                 if button(ui, t.session.can_go_back(), "Back").clicked() {
@@ -158,7 +155,7 @@ impl App {
                 }
             });
             if !wide {
-                live_strip(ui, snap.latest.as_ref(), &snap.feed);
+                live_strip(ui, snap.latest.as_ref(), &snap.feed, &label);
             }
         };
         if wide {
@@ -244,10 +241,8 @@ fn clip_card(ui: &mut egui::Ui, player: Option<&mut clip::Player>, ticked: bool)
         let p = ui.painter();
         p.rect_filled(rect, R_CONTROL, CANVAS);
         let mut problem = None;
-        let mut stats = None;
         if let Some(player) = player {
             let texture = player.texture(&ctx).map(|t| t.id());
-            stats = Some(player.stats);
             problem = player.problem.clone();
             match texture {
                 Some(id) => {
@@ -272,15 +267,11 @@ fn clip_card(ui: &mut egui::Ui, player: Option<&mut clip::Player>, ticked: bool)
             p.rect_stroke(pill, 24.0, line(1.5, FRESH), StrokeKind::Inside);
             p.text(c, Align2::CENTER_CENTER, "\u{2714}  Got it", FontId::proportional(SIZE_SECTION), TEXT);
         }
-        // What playing this clip cost: decoding happens once, on a worker thread.
-        if let Some(stats) = stats.filter(|s| s.frames > 0) {
-            ui.label(meta(format!("Clip: {}.", stats.line())));
-        }
     });
 }
 
 /// What the pen reports right now. Every state is a word next to its dot, never the dot alone.
-fn live_strip(ui: &mut egui::Ui, latest: Option<&facet_core::PenLive>, feed: &Feed) {
+fn live_strip(ui: &mut egui::Ui, latest: Option<&facet_core::PenLive>, feed: &Feed, label: &dyn Fn(&str) -> String) {
     card(ui, |ui| {
         ui.horizontal(|ui| {
             section(ui, "Your pen now");
@@ -322,11 +313,34 @@ fn live_strip(ui: &mut egui::Ui, latest: Option<&facet_core::PenLive>, feed: &Fe
             Some(g) => format!("{} (number {})", service::gesture_title(g), l.top_seq),
             None => "None yet".to_string(),
         });
-        kv(ui, "Mode", if l.mode.is_empty() { "unknown".to_string() } else { l.mode.clone() });
+        kv(ui, "Top button", if l.top_connected { "connected" } else { "asleep: one click wakes it" });
+        kv(ui, "Mode", if l.mode.is_empty() { "unknown".to_string() } else { label(&l.mode) });
     });
 }
 
-fn summary(ui: &mut egui::Ui, session: &mut Session, now: u64) {
+/// What stands between the user and this step's tick, said before they wonder: the wrong mode, a sleeping top
+/// button, and what the gesture asked the desktop for.
+fn hints(step: Step, ticked: bool, live: Option<&facet_core::PenLive>, home: &str, names: &Names, asked: Option<(Option<String>, Option<String>)>) -> Vec<(Color32, String)> {
+    let mut out = vec![];
+    if let Some(l) = live {
+        if !ticked && step.away_from_home() && l.mode == home {
+            out.push((WARNING, format!("The pen is in {}. Double-click the side button above the screen to switch to {} first.", names.home, names.other)));
+        }
+        if !ticked && step.top_button() && !l.top_connected {
+            out.push((WARNING, "Top button: asleep. Click it once to wake the pen's Bluetooth link, then do the gesture.".to_string()));
+        }
+    }
+    if step.top_button() {
+        match asked {
+            Some((Some(window), _)) => out.push((FRESH, format!("The pen service asked the desktop to open: {window}."))),
+            Some((None, Some(command))) => out.push((FRESH, format!("The pen service asked the desktop to run: {command}."))),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn summary(ui: &mut egui::Ui, session: &mut Session, names: &Names, now: u64) {
     let (passed, skipped) = (session.count(Outcome::Passed), session.count(Outcome::Skipped));
     ui.horizontal(|ui| {
         ui.label(RichText::new("Summary").size(SIZE_DISPLAY).strong());
@@ -345,9 +359,9 @@ fn summary(ui: &mut egui::Ui, session: &mut Session, now: u64) {
                 dot(ui, color);
                 let (rect, _) = ui.allocate_exact_size(vec2(110.0, 20.0), Sense::hover());
                 ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, word, FontId::proportional(SIZE_BODY), if *result == Some(Outcome::Passed) { TEXT } else { TEXT_2 });
-                let (rect, _) = ui.allocate_exact_size(vec2(230.0, 20.0), Sense::hover());
+                let (rect, _) = ui.allocate_exact_size(vec2(250.0, 20.0), Sense::hover());
                 ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, step.title(), FontId::proportional(SIZE_BODY), TEXT);
-                ui.label(meta(step.instruction()));
+                ui.label(meta(step.instruction(names)));
             });
         }
     });

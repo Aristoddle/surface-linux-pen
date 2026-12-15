@@ -231,7 +231,7 @@ mod tests {
     fn every_step_has_an_embedded_clip_of_the_right_size_that_loops() {
         let mut bytes = 0;
         for step in Step::ALL {
-            let f = frames(step.key()).unwrap_or_else(|| panic!("no clip for {}", step.key()));
+            let f = frames(step.clip()).unwrap_or_else(|| panic!("no clip for {}", step.key()));
             assert!(f.len() >= 48, "{}: {} frames", step.key(), f.len());
             bytes += f.iter().map(|b| b.len()).sum::<usize>();
             let first = decode(f[0]).unwrap();
@@ -244,7 +244,10 @@ mod tests {
             let differing = first.pixels.iter().zip(&last.pixels).filter(|(a, b)| a.r().abs_diff(b.r()) > 24 || a.a().abs_diff(b.a()) > 24).count();
             assert!(differing * 100 < first.pixels.len(), "{}: {differing} pixels differ between the last and first frame", step.key());
         }
-        assert_eq!(CLIPS.len(), Step::ALL.len(), "no clip without a step");
+        let mut used: Vec<&str> = Step::ALL.iter().map(|s| s.clip()).collect();
+        used.sort();
+        used.dedup();
+        assert_eq!(CLIPS.iter().map(|c| c.0).collect::<Vec<_>>(), used, "no clip without a step, no step without a clip");
         assert!(bytes <= 25_000_000, "the clips are {bytes} bytes; the budget is 25 MB");
     }
 

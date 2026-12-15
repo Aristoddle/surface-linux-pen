@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""facet-session: the part of Facet that runs as YOU, inside the desktop session.
+
+facetd is a sandboxed root service: it turns pen input into pen output and reports what happened on
+/run/facet/live.sock. It never starts programs. When a gesture is bound to `open = "..."` or `run = "..."` in
+~/.config/facet/facet.toml, facetd puts the request on the feed (session_seq / session_open / session_run) and
+this agent carries it out with your privileges.
+
+Run by the user unit packaging/facet-session.service. Read-only on the socket; safe to restart any time."""
+import json, os, shlex, socket, subprocess, sys, time
+
+SOCK = "/run/facet/live.sock"
+HERE = os.path.dirname(os.path.abspath(__file__))
+# What each `open = "..."` name starts. "panel" is the Gym until the Facet app's pen page is merged.
+OPENERS = {"panel": ["/usr/bin/python3", "-I", os.path.join(os.path.dirname(HERE), "gym", "gym.py")]}
+
+
+def start(argv):
+    subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def requests(msg):
+    """The command lines one feed line asks for (pure: no side effects)."""
+    out = []
+    target = msg.get("session_open")
+    if target in OPENERS:
+        out.append(OPENERS[target])
+    elif target:
+        print(f"facet-session: nothing registered for open = {target!r}", flush=True)
+    if msg.get("session_run"):
+        try:
+            out.append(shlex.split(msg["session_run"]))
+        except ValueError as e:
+            print(f"facet-session: cannot parse run = {msg['session_run']!r}: {e}", flush=True)
+    return [a for a in out if a]
+
+
+def handle(line, last_seq):
+    msg = json.loads(line)
+    seq = msg.get("session_seq", 0)
+    if last_seq is None or seq <= last_seq:      # the first line after connecting only sets the baseline
+        return seq
+    for argv in requests(msg):
+        print(f"facet-session: starting {argv[0]}", flush=True)
+        try:
+            start(argv)
+        except OSError as e:
+            print(f"facet-session: could not start {argv[0]}: {e}", flush=True)
+    return seq
+
+
+def main():
+    while True:
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(SOCK)
+            last = None
+            for line in s.makefile():
+                if line.strip():
+                    last = handle(line, last)
+        except (OSError, ValueError) as e:
+            print(f"facet-session: feed unavailable ({e}); retrying", flush=True)
+        time.sleep(2)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

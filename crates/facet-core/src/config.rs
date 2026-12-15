@@ -25,13 +25,30 @@ pub enum DragAction {
     Zoom,
 }
 
-/// What a top-button gesture does.
+/// What a button gesture does. Any combination may be set; they fire together.
+///
+/// ```toml
+/// top_hold   = { keys = "Print" }                 # press a key chord
+/// top_single = { run = "flatpak run com.github.flxzt.rnote" }   # start a program, as you
+/// top_double = { open = "panel" }                 # open a Facet window
+/// side_double = { goto = "nav" }                  # switch mode
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Trigger {
     /// Switch to this mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goto: Option<String>,
+    /// Press and release a key chord, e.g. "ctrl+shift+s" or "Print" (names: `keys::parse_chord`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<String>,
+    /// Open a Facet window in the desktop session ("panel" = the pen panel).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<String>,
+    /// Run this command line in the desktop session, as the user (never as root: facetd only reports it on the
+    /// live feed, and `facet-session` runs it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -42,6 +59,18 @@ pub struct Mode {
     pub label: Option<String>,
     #[serde(default)]
     pub side_drag: DragAction,
+    /// What dragging the TIP on the screen does with no button held. "passthrough" = the pen clicks and draws.
+    /// "scroll" = a full mode switch, like Photoshop's hand tool: the tip only pans and never clicks, and side
+    /// taps are swallowed too. Use the touchscreen or trackpad to click while in such a mode.
+    #[serde(default)]
+    pub tip_drag: DragAction,
+    /// What dragging the ERASER end on the screen does. "passthrough" = erase, as the pen does by itself.
+    /// "zoom" = up or right zooms in, down or left zooms out (needs no Bluetooth, unlike the top button).
+    #[serde(default)]
+    pub eraser_drag: DragAction,
+    /// Two quick side-button clicks while hovering (the pen never touches the screen).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_double: Option<Trigger>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_single: Option<Trigger>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -64,11 +93,38 @@ pub struct Tuning {
     pub drag_threshold_mm: f64,
     /// true: content follows the pen (touchscreen feel). false: wheel direction (pen down = scroll down).
     pub natural_scroll: bool,
+    /// Tip feel. The raw pressure the lightest contact reports, as a fraction of the device range; it becomes 0.
+    /// Measured on Joe's pen 2026-12-14: no contact ever reports below about 0.16.
+    pub pressure_floor: f64,
+    /// The raw pressure that counts as full pressure (a firm press reached about 0.82); it becomes 1.
+    pub pressure_ceiling: f64,
+    /// Curve between floor and ceiling: 1.0 linear, below 1 softer (more ink for less force), above 1 firmer.
+    pub pressure_gamma: f64,
 }
 
 impl Default for Tuning {
     fn default() -> Self {
-        Tuning { scroll_mm_per_detent: 4.0, zoom_mm_per_detent: 8.0, drag_threshold_mm: 1.5, natural_scroll: true }
+        Tuning {
+            scroll_mm_per_detent: 4.0,
+            zoom_mm_per_detent: 8.0,
+            drag_threshold_mm: 1.5,
+            natural_scroll: true,
+            pressure_floor: 0.16,
+            pressure_ceiling: 0.80,
+            pressure_gamma: 1.0,
+        }
+    }
+}
+
+impl Tuning {
+    /// Raw device pressure (0..=max) to the pressure apps see (1..=max while touching).
+    pub fn map_pressure(&self, raw: i32, max: i32) -> i32 {
+        if raw <= 0 || max <= 0 {
+            return raw;
+        }
+        let span = (self.pressure_ceiling - self.pressure_floor).max(0.01);
+        let f = ((raw as f64 / max as f64 - self.pressure_floor) / span).clamp(0.0, 1.0);
+        ((f.powf(self.pressure_gamma) * max as f64).round() as i32).clamp(1, max)
     }
 }
 
@@ -88,6 +144,7 @@ pub enum ConfigError {
     Version(u32),
     MissingDefaultMode(String),
     UnknownGoto { mode: String, gesture: &'static str, target: String },
+    BadKeys { mode: String, gesture: &'static str, part: String },
     BadTuning(&'static str),
 }
 
@@ -99,6 +156,9 @@ impl std::fmt::Display for ConfigError {
             ConfigError::MissingDefaultMode(m) => write!(f, "default_mode \"{m}\" has no [modes.{m}] table"),
             ConfigError::UnknownGoto { mode, gesture, target } => {
                 write!(f, "[modes.{mode}] {gesture}.goto = \"{target}\" names no mode")
+            }
+            ConfigError::BadKeys { mode, gesture, part } => {
+                write!(f, "modes.{mode}.{gesture}: `{part}` is not a key (examples: \"ctrl+shift+s\", \"Print\", \"super+F5\")")
             }
             ConfigError::BadTuning(why) => write!(f, "[tuning] {why}"),
         }
@@ -126,10 +186,21 @@ impl Config {
             return Err(ConfigError::MissingDefaultMode(self.default_mode.clone()));
         }
         for (name, m) in &self.modes {
-            for (gesture, t) in [("top_single", &m.top_single), ("top_double", &m.top_double), ("top_hold", &m.top_hold)] {
-                if let Some(Trigger { goto: Some(target) }) = t {
+            for (gesture, t) in [
+                ("side_double", &m.side_double),
+                ("top_single", &m.top_single),
+                ("top_double", &m.top_double),
+                ("top_hold", &m.top_hold),
+            ] {
+                let Some(t) = t else { continue };
+                if let Some(target) = &t.goto {
                     if !self.modes.contains_key(target) {
                         return Err(ConfigError::UnknownGoto { mode: name.clone(), gesture, target: target.clone() });
+                    }
+                }
+                if let Some(chord) = &t.keys {
+                    if let Err(part) = crate::keys::parse_chord(chord) {
+                        return Err(ConfigError::BadKeys { mode: name.clone(), gesture, part });
                     }
                 }
             }
@@ -141,6 +212,12 @@ impl Config {
         if !(t.drag_threshold_mm >= 0.0) {
             return Err(ConfigError::BadTuning("drag_threshold_mm must be >= 0"));
         }
+        if !(t.pressure_floor >= 0.0 && t.pressure_ceiling <= 1.0 && t.pressure_ceiling - t.pressure_floor >= 0.05) {
+            return Err(ConfigError::BadTuning("pressure_floor and pressure_ceiling must be 0..1 and at least 0.05 apart"));
+        }
+        if !(t.pressure_gamma >= 0.2 && t.pressure_gamma <= 5.0) {
+            return Err(ConfigError::BadTuning("pressure_gamma must be between 0.2 and 5"));
+        }
         Ok(())
     }
 
@@ -150,7 +227,8 @@ impl Config {
 }
 
 impl Default for Config {
-    /// Joe's mapping (2026-12-14): side+drag scrolls; top double-click toggles a sticky Zoom mode where side+drag zooms.
+    /// Joe's mapping (2026-12-14): Click, and one Nav mode (tip pans, side + swipe zooms) toggled by double-clicking
+    /// the side button. A full mode switch: Nav never clicks. Top double-click opens the pen panel.
     fn default() -> Self {
         Config::parse(DEFAULT_TOML).expect("built-in default config is valid")
     }
@@ -158,22 +236,36 @@ impl Default for Config {
 
 pub const DEFAULT_TOML: &str = r#"
 version = 1
-default_mode = "ink"
+default_mode = "click"
 
 [tuning]
 scroll_mm_per_detent = 4.0
 zoom_mm_per_detent = 8.0
 drag_threshold_mm = 1.5
 natural_scroll = true
+pressure_floor = 0.16              # lightest contact this pen reports (fraction of the range) -> 0
+pressure_ceiling = 0.80            # a firm press -> full pressure
+pressure_gamma = 1.0               # <1 softer tip, >1 firmer
 
-[modes.ink]
-label = "Ink"
-side_drag = "scroll"          # hold side + drag on the screen = scroll; side + tap (no drag) stays a right click
-top_double = { goto = "zoom" }
+# Two modes. Double-click the SIDE button (pen hovering) to switch; no pen flip needed.
+# Top (eraser) button: double-click opens the pen panel, hold takes a screenshot (GNOME's screenshot UI).
+# Every gesture (side_double, top_single, top_double, top_hold) can be bound to any mix of:
+#   goto = "mode"   keys = "ctrl+shift+s"   run = "any command"   open = "panel"
+# top_single is free.
 
-[modes.zoom]
-label = "Zoom"
-side_drag = "zoom"            # hold side + drag up/down = zoom in/out
-top_double = { goto = "ink" }
-timeout_s = 30                # back to Ink after 30 s idle
+[modes.click]
+label = "Click"
+side_drag = "passthrough"          # side button = right click under the pen
+side_double = { goto = "nav" }
+top_double = { open = "panel" }
+top_hold = { keys = "Print" }
+
+[modes.nav]
+label = "Nav"
+tip_drag = "scroll"                # the tip pans the page and never clicks
+side_drag = "zoom"                 # hold side: swipe up = zoom in, down = zoom out (press it mid-drag too)
+eraser_drag = "zoom"               # the eraser end zooms too: up/right = in, down/left = out
+side_double = { goto = "click" }
+top_double = { open = "panel" }
+top_hold = { keys = "Print" }
 "#;

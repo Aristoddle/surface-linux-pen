@@ -1,3 +1,3 @@
-{"t_ms":100000,"in_range":false,"touching":false,"eraser":false,"side":false,"pressure":0.0,"x":0.5,"y":0.5,"mode":"ink","last_top":"top_single","top_seq":7}
-{"t_ms":101300,"in_range":false,"touching":false,"eraser":false,"side":false,"pressure":0.0,"x":0.5,"y":0.5,"mode":"ink","last_top":"top_hold","top_seq":8}
-{"t_ms":101316,"in_range":false,"touching":false,"eraser":false,"side":false,"pressure":0.0,"x":0.5,"y":0.5,"mode":"ink","last_top":"top_hold","top_seq":8}
+{"t_ms":100000,"in_range":false,"touching":false,"eraser":false,"side":false,"pressure":0.0,"x":0.5,"y":0.5,"mode":"click","last_top":"top_single","top_seq":7,"top_connected":true,"session_seq":0}
+{"t_ms":101300,"in_range":false,"touching":false,"eraser":false,"side":false,"pressure":0.0,"x":0.5,"y":0.5,"mode":"click","last_top":"top_hold","top_seq":8,"top_connected":true,"session_seq":0}
+{"t_ms":101316,"in_range":false,"touching":false,"eraser":false,"side":false,"pressure":0.0,"x":0.5,"y":0.5,"mode":"click","last_top":"top_hold","top_seq":8,"top_connected":true,"session_seq":0}

@@ -73,19 +73,19 @@ def ripple(t, start, life=0.5):
 # ---------- the clips (pure): every animated value as a function of time ----------
 HOVER_H = 0.16  # tip height above the screen while hovering
 HOME = (-0.48, -0.05)  # where the tip rests over the screen
-DURATION = {"zoom": 3.5}  # seconds; every other clip is 2.5
+DURATION = {}  # seconds, for clips that are not 2.5 s long (none today)
+# The names are the Trainer's clip keys (`Step::clip` in crates/facet-app/src/trainer.rs).
 CLIPS = [
     "hover",
     "tap",
     "pressure",
-    "side-hover",
     "side-tap",
-    "side-drag",
-    "eraser",
-    "top-single",
+    "side-double",
+    "nav-pan",
+    "nav-side-zoom",
+    "nav-eraser-zoom",
     "top-double",
     "top-hold",
-    "zoom",
 ]
 TRAIL_DOTS = 44
 SCROLL_KEYS = [(0.6, 0.0), (1.05, 0.38), (1.6, -0.38), (2.0, 0.0)]  # (time, tip y offset) of the scroll drag
@@ -155,16 +155,20 @@ def pose(clip, t):
         s["x"] += (a[0] - s["x"]) * back
         if t < 0.45:
             s["x"], s["y"] = a
-    elif clip == "side-hover":
-        s["side"] = pulse(t, 0.7, 1.75)
-        s["ripples"].append(("side",) + ripple(t, 0.72, 0.6))
     elif clip == "side-tap":
         s["side"] = pulse(t, 0.4, 2.0)
         s["h"] = track(t, [(0.95, HOVER_H), (1.12, 0.0), (1.32, 0.0), (1.5, HOVER_H)])
         s["contact"] = 0.45 * pulse(t, 1.1, 1.32, 0.04)
         s["ripples"].append(("screen",) + ripple(t, 1.12, 0.7))
-    elif clip == "side-drag":
-        s["side"] = pulse(t, 0.25, 2.2)
+    elif clip == "side-double":
+        # Hovering: two quick side clicks, then the screen edge lights up (the mode changed).
+        s["side"] = max(pulse(t, 0.55, 0.75, 0.05), pulse(t, 0.95, 1.15, 0.05))
+        s["ripples"].append(("side",) + ripple(t, 0.58, 0.5))
+        s["ripples"].append(("side",) + ripple(t, 0.98, 0.5))
+        s["frame_glow"] = pulse(t, 1.2, 2.2, 0.2)
+    elif clip == "nav-pan":
+        # Nav (edge lit the whole clip): the bare tip drags up, then down, and the page follows. No button.
+        s["frame_glow"] = 1.0
         s["h"] = track(t, [(0.45, HOVER_H), (0.6, 0.0), (2.0, 0.0), (2.15, HOVER_H)])
         dy = track(t, SCROLL_KEYS)
         s["y"] += dy
@@ -172,26 +176,31 @@ def pose(clip, t):
         s["content"] = 1.0
         s["content_dy"] = dy * 0.5
         s["trail"] = scroll_trail(t)
-    elif clip == "eraser":
-        s["flip"] = track(t, [(0.0, 0.0), (0.55, 1.0), (1.9, 1.0), (2.45, 0.0)])
+    elif clip == "nav-side-zoom":
+        # Nav: the tip is panning; the side button goes down mid-drag and the same drag zooms.
+        s["frame_glow"] = 1.0
+        s["h"] = track(t, [(0.3, HOVER_H), (0.45, 0.0), (1.95, 0.0), (2.1, HOVER_H)])
+        pan = track(t, [(0.45, 0.0), (0.95, 0.2), (1.95, 0.2), (2.4, 0.0)])
+        zoom = track(t, [(1.1, 0.0), (1.75, 1.0), (1.95, 1.0), (2.4, 0.0)])
+        s["y"] += pan + 0.24 * track(t, [(1.1, 0.0), (1.75, 1.0), (1.95, 1.0), (2.4, 0.0)])
+        s["side"] = pulse(t, 1.0, 1.9)
+        s["ripples"].append(("side",) + ripple(t, 1.02, 0.5))
+        s["contact"] = 0.4 * pulse(t, 0.45, 1.95, 0.04)
+        s["content"] = 1.0
+        s["content_dy"] = pan * 0.5
+        s["content_scale"] = 1.0 + 0.4 * zoom
+    elif clip == "nav-eraser-zoom":
+        # Nav: flip the pen, put the eraser end down and swipe up: the page zooms in.
+        s["frame_glow"] = 1.0
+        s["flip"] = track(t, [(0.0, 0.0), (0.5, 1.0), (1.95, 1.0), (2.45, 0.0)])
         lift = math.sin(math.pi * s["flip"]) ** 2
-        s["h"] = HOVER_H + 0.05 * lift
         down = pulse(t, 0.7, 1.75, 0.1)
-        s["h"] -= HOVER_H * down
-        rub = track(t, [(0.7, 0.0), (0.95, 1.0), (1.2, 0.0), (1.45, 1.0), (1.75, 0.5), (2.2, 0.0)])
-        x0, x1 = -0.72, -0.05
-        s["x"] = HOME[0] + (x0 + (x1 - x0) * rub - HOME[0]) * pulse(t, 0.6, 1.9, 0.25)
+        s["h"] = HOVER_H + 0.05 * lift - HOVER_H * down
+        swipe = track(t, [(0.8, 0.0), (1.6, 1.0), (1.75, 1.0), (2.3, 0.0)])
+        s["y"] += 0.4 * swipe
         s["contact"] = 0.5 * down
-        s["in_range"] = 1.0
-        erased = track(t, [(0.7, 0.0), (0.95, 1.0)])
-        back = track(t, [(2.05, 0.0), (2.4, 1.0)])
-        for i in range(INK_DOTS):
-            v = i / (INK_DOTS - 1)
-            alpha = (1.0 if v > erased else 0.0) if t < 2.0 else back
-            s["ink"].append((x0 + (x1 - x0) * v, HOME[1] + 0.03 * math.sin(v * 9.0), alpha))
-    elif clip == "top-single":
-        s["top"] = pulse(t, 0.9, 1.25)
-        s["ripples"].append(("top",) + ripple(t, 0.95, 0.7))
+        s["content"] = 1.0
+        s["content_scale"] = 1.0 + 0.4 * swipe
     elif clip == "top-double":
         s["top"] = max(pulse(t, 0.7, 0.92, 0.05), pulse(t, 1.12, 1.34, 0.05))
         s["ripples"].append(("top",) + ripple(t, 0.74, 0.55))
@@ -200,18 +209,6 @@ def pose(clip, t):
         s["top"] = pulse(t, 0.5, 1.9)
         s["top_fill"] = track(t, [(0.5, 0.0), (1.7, 1.0)]) * (1.0 - smooth((t - 1.9) / 0.2))
         s["ripples"].append(("top",) + ripple(t, 1.7, 0.6))
-    elif clip == "zoom":
-        s["top"] = max(pulse(t, 0.3, 0.5, 0.05), pulse(t, 0.68, 0.88, 0.05))
-        s["ripples"].append(("top",) + ripple(t, 0.34, 0.5))
-        s["ripples"].append(("top",) + ripple(t, 0.72, 0.5))
-        s["frame_glow"] = pulse(t, 0.95, 3.0, 0.2)
-        s["side"] = pulse(t, 1.25, 3.0)
-        s["h"] = track(t, [(1.45, HOVER_H), (1.6, 0.0), (2.8, 0.0), (2.95, HOVER_H)])
-        dy = track(t, [(1.6, 0.0), (2.6, 0.42), (2.8, 0.42), (3.3, 0.0)])
-        s["y"] += dy
-        s["contact"] = 0.4 * pulse(t, 1.6, 2.8, 0.04)
-        s["content"] = 1.0
-        s["content_scale"] = 1.0 + 0.4 * track(t, [(1.6, 0.0), (2.6, 1.0), (2.95, 1.0), (3.35, 0.0)])
     else:
         raise SystemExit(f"unknown clip {clip!r}; known: {', '.join(CLIPS)}")
     assert 0.0 <= t <= T + 1e-6
@@ -454,7 +451,7 @@ class Scene:
         self.hover, self.hover_mat = fx("hover", lambda bm: annulus(bm, 0.82, 1.0), strength=2.0)
         self.screen_ripples = [fx(f"ripple-screen{i}", lambda bm: annulus(bm, 0.9, 1.0)) for i in range(2)]
         self.top_ripples = [fx(f"ripple-top{i}", lambda bm: annulus(bm, 0.86, 1.0)) for i in range(2)]
-        self.side_ripples = [fx(f"ripple-side{i}", lambda bm: annulus(bm, 0.86, 1.0)) for i in range(1)]
+        self.side_ripples = [fx(f"ripple-side{i}", lambda bm: annulus(bm, 0.86, 1.0)) for i in range(2)]
         # Rings around a button stand in a plane that faces the camera (the pen's -Y side), or they would be
         # seen edge-on.
         self.top_fx = self.facing_camera("top-fx", PEN_LEN - 0.06)
@@ -592,7 +589,16 @@ def main():
         report["clips"][clip] = {"frames": len(wanted), "of": total, "seconds": round(time.time() - began, 1), "bytes": size}
         print(f"clip {clip}: {len(wanted)} frames in {time.time() - began:.1f} s, {size} bytes", flush=True)
     if not args.frames and not args.png:
-        with open(os.path.join(os.path.abspath(args.out), "render-report.json"), "w") as fh:
+        # A render of some clips keeps the numbers of the others, and forgets clips that no longer exist.
+        path = os.path.join(os.path.abspath(args.out), "render-report.json")
+        try:
+            with open(path) as fh:
+                earlier = json.load(fh).get("clips", {})
+        except (OSError, ValueError):
+            earlier = {}
+        merged = {c: report["clips"].get(c) or earlier.get(c) for c in CLIPS}
+        report["clips"] = {c: v for c, v in merged.items() if v}
+        with open(path, "w") as fh:
             json.dump(report, fh, indent=2)
             fh.write("\n")
 
