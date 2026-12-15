@@ -1,13 +1,17 @@
-//! The Pen page: service switch, the pen picture with its four hotspots, and the panel for the tapped part.
-//! Rendering only: states come from `control`, words and highlights from `pen`, edits go through `edit`.
+//! The Pen page, which is the pen panel a top double-click opens: the service switch, the pen picture with its
+//! four hotspots lit from the live feed, a Click | Nav switch that follows the pen, and the panel for the tapped
+//! part with its bindings editor. Rendering only: states come from `control`, words and highlights from `pen`,
+//! edits go through `edit`.
 
 use super::*;
 use crate::control::{State, Verb};
-use crate::pen::{self, Hotspot, PenView};
+use crate::pen::PenView;
 use eframe::egui::{pos2, vec2, Align2, Pos2, Rect, Shape, StrokeKind};
 
 const SWITCH: egui::Vec2 = vec2(84.0, TARGET);
-const CALLOUT: egui::Vec2 = vec2(250.0, 62.0);
+const CALLOUT: egui::Vec2 = vec2(290.0, 62.0);
+/// How long the tail stays lit after a top-button gesture arrives.
+const TOP_FLASH: Duration = Duration::from_millis(900);
 const PICTURE_HEIGHT: f32 = 268.0;
 const PICTURE_MAX: f32 = 430.0;
 /// Pen body colours: matte greys from the Midnight Ink ramp, a step lighter than the cards so the pen reads.
@@ -18,9 +22,30 @@ const BODY_DARK: Color32 = Color32::from_rgb(0x2B, 0x30, 0x40);
 impl App {
     pub(super) fn pen_page(&mut self, ui: &mut egui::Ui) {
         self.service_card(ui);
-        let view = pen::view(&self.service);
-        self.picture_card(ui, &view);
-        self.hotspot_panel(ui);
+        let view = self.pen_view();
+        // Follow the pen: when its mode changes, drop the mode picked by hand.
+        let pen_mode = view.mode_name().map(str::to_string);
+        if pen_mode != self.pen_mode_seen {
+            if self.pen_mode_seen.is_some() {
+                self.pen_mode = None;
+            }
+            self.pen_mode_seen = pen_mode.clone();
+        }
+        // A top-button gesture is over by the time it is reported: light the tail for a moment.
+        let seq = view.live.as_ref().map(|l| l.top_seq);
+        if let (Some(now), Some(before)) = (seq, self.top_seen) {
+            if now > before {
+                self.top_flash = Some(Instant::now());
+            }
+        }
+        self.top_seen = seq;
+        let flashing = self.top_flash.is_some_and(|t| t.elapsed() < TOP_FLASH);
+        if flashing {
+            ui.ctx().request_repaint_after(TOP_FLASH);
+        }
+        let shown = pen::shown_mode(&self.model, self.pen_mode.as_deref(), pen_mode.as_deref());
+        self.picture_card(ui, &view, &shown, flashing);
+        self.hotspot_panel(ui, &view, &shown);
     }
 
     fn service_card(&mut self, ui: &mut egui::Ui) {
@@ -79,40 +104,60 @@ impl App {
         }
     }
 
-    fn picture_card(&mut self, ui: &mut egui::Ui, view: &PenView) {
-        let default_label = self.model.display_label(&self.model.draft.default_mode);
+    fn picture_card(&mut self, ui: &mut egui::Ui, view: &PenView, shown: &str, flashing: bool) {
+        let shown_label = self.model.display_label(shown);
+        let labels: Vec<(String, String)> = self.model.mode_names().iter().map(|n| (n.clone(), self.model.display_label(n))).collect();
         let mut tapped = None;
         // What is left of the page below the service card.
         let room = ui.available_height();
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 section(ui, "Your pen");
-                let live_note = if view.live.reports_anything() { "" } else { " Hover and pressure are not shown: the pen service does not report them yet." };
-                ui.label(meta(format!("What each part does in {default_label}, the default mode. Tap a part to see more or change it.{live_note}")));
+                ui.add_space(SP_MD);
+                for (name, label) in &labels {
+                    if chip(ui, name == shown, label).clicked() {
+                        self.pen_mode = Some(name.clone());
+                    }
+                }
+                ui.label(meta(match &view.mode {
+                    Some((name, _)) if name == shown && view.current() => format!("The pen is in {shown_label}. Tap a part to change what it does."),
+                    Some((_, label)) if view.current() => format!("The pen is in {label}. Tap a part to change what it does in {shown_label}."),
+                    _ => format!("Tap a part to change what it does in {shown_label}."),
+                }));
             });
             // With no panel open the picture takes the room the panel would use.
-            let height = if self.hotspot.is_some() { PICTURE_HEIGHT } else { (room - 76.0).clamp(PICTURE_HEIGHT, PICTURE_MAX) };
+            let height = if self.hotspot.is_some() { PICTURE_HEIGHT } else { (room - 190.0).clamp(PICTURE_HEIGHT, PICTURE_MAX) };
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
             let geo = Geometry::new(rect);
-            draw_pen(ui.painter(), &geo, view, self.hotspot);
-            // Labels are placed by hand inside the picture; a child keeps them from moving the card's cursor.
-            let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(rect));
-            for h in Hotspot::ALL {
-                // The part itself is a target too (the tail is the top button; the eraser has its label).
-                if let Some(part) = geo.part(h) {
-                    let id = ui.id().with(("pen-part", h.title()));
-                    if ui.interact(part, id, Sense::click()).clicked() {
+            draw_pen(ui.painter(), &geo, view, self.hotspot, flashing);
+            {
+                // Labels are placed by hand inside the picture; a child keeps them from moving the card's cursor.
+                let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                for h in Hotspot::ALL {
+                    // The part itself is a target too (the tail is the top button; the eraser has its label).
+                    if let Some(part) = geo.part(h) {
+                        let id = ui.id().with(("pen-part", h.title()));
+                        if ui.interact(part, id, Sense::click()).clicked() {
+                            tapped = Some(h);
+                        }
+                    }
+                    let selected = self.hotspot == Some(h);
+                    let lit = view.lit(h) || (h == Hotspot::Top && flashing);
+                    leader(ui.painter(), &geo, h, selected || lit);
+                    let label = egui::Button::new(two_line(h.title(), &pen::summary(&self.model, shown, h)))
+                        .fill(if selected || lit { accent_soft() } else { ELEVATED })
+                        .stroke(line(if selected || lit { 1.5 } else { 1.0 }, if selected || lit { ACCENT } else { SEPARATOR }));
+                    if ui.put(geo.callout(h), label).clicked() {
                         tapped = Some(h);
                     }
                 }
-                let selected = self.hotspot == Some(h);
-                leader(ui.painter(), &geo, h, selected);
-                let label = egui::Button::new(two_line(h.title(), &pen::summary(&self.model, h)))
-                    .fill(if selected { accent_soft() } else { ELEVATED })
-                    .stroke(line(if selected { 1.5 } else { 1.0 }, if selected { ACCENT } else { SEPARATOR }));
-                if ui.put(geo.callout(h), label).clicked() {
-                    tapped = Some(h);
-                }
+            }
+            live_strip(ui, view, matches!(self.live.source(), live::Source::Replay(_)));
+            for rule in pen::rules(&self.model) {
+                text_row(ui, |ui| {
+                    dot(ui, ACCENT);
+                    ui.label(meta(rule));
+                });
             }
         });
         if let Some(h) = tapped {
@@ -121,25 +166,20 @@ impl App {
         }
     }
 
-    fn hotspot_panel(&mut self, ui: &mut egui::Ui) {
+    fn hotspot_panel(&mut self, ui: &mut egui::Ui, view: &PenView, shown: &str) {
         let Some(h) = self.hotspot else { return };
-        let name = self.model.draft.default_mode.clone();
-        let default_label = self.model.display_label(&name);
-        // Only the top-button panel lists modes and gesture sentences.
-        let top = (h == Hotspot::Top).then(|| {
-            let labels: Vec<(String, String)> = self.model.mode_names().iter().map(|n| (n.clone(), self.model.display_label(n))).collect();
-            (labels, GESTURES.map(|g| pen::top_line(&self.model, &name, g)))
-        });
+        let name = shown.to_string();
+        let shown_label = self.model.display_label(&name);
+        let is_default = self.model.is_default(&name);
+        let default_label = self.model.display_label(&self.model.draft.default_mode);
+        let labels: Vec<(String, String)> = self.model.mode_names().iter().map(|n| (n.clone(), self.model.display_label(n))).collect();
         let mut close = false;
         let Some(mode) = self.model.draft.modes.get_mut(&name) else { return };
+        let cx = bindings::Binding { mode_name: &name, is_default, default_label: &default_label, labels: &labels };
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                section(ui, h.title());
-                ui.label(meta(match h {
-                    Hotspot::Tip | Hotspot::Eraser => "The same in every mode.".to_string(),
-                    Hotspot::Side => format!("In {default_label}, the default mode. A draft until you Save; other modes are under Advanced."),
-                    Hotspot::Top => format!("In {default_label}, the default mode. A gesture can switch modes; the pen reports it once, after you let go. A draft until you Save."),
-                }));
+                section(ui, &format!("{} in {shown_label}", h.title()));
+                ui.label(meta("A draft until you Save. Each gesture can do any mix of the four actions; they fire together."));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if button(ui, true, "Close").clicked() {
                         close = true;
@@ -147,21 +187,26 @@ impl App {
                 });
             });
             match h {
-                Hotspot::Tip | Hotspot::Eraser => {
-                    ui.label(pen::fixed_explain(h));
-                    note(ui, "Not configurable yet: facet.toml has no setting for this part.");
-                }
+                Hotspot::Tip | Hotspot::Eraser => drag_editor(ui, mode, h),
                 Hotspot::Side => {
-                    ui.label("Hold the side button and drag the pen on the screen:");
-                    side_drag_editor(ui, mode);
+                    drag_editor(ui, mode, h);
+                    ui.add_space(SP_MD);
+                    note(ui, "Two quick side clicks while the pen hovers:");
+                    bindings::binding_editor(ui, mode, Gesture::SideDouble, &cx);
+                    side_double_cost(ui, mode);
                 }
                 Hotspot::Top => {
-                    let (labels, lines) = top.as_ref().expect("built above for the top button");
-                    top_gesture_editor(ui, mode, &name, true, &default_label, labels, Some(lines));
                     text_row(ui, |ui| {
-                        dot(ui, ACCENT);
-                        ui.label(RichText::new(pen::safety_rule(&default_label)).size(SIZE_META).color(TEXT));
+                        ui.label(meta("Needs the pen's Bluetooth link. The pen decides single, double or hold itself and reports once, after you let go."));
+                        if let Some((awake, words)) = view.top_link() {
+                            dot(ui, if awake { FRESH } else { WARNING });
+                            ui.label(RichText::new(words).size(SIZE_META).color(TEXT));
+                        }
                     });
+                    for g in h.gestures() {
+                        ui.add_space(SP_MD);
+                        bindings::binding_editor(ui, mode, *g, &cx);
+                    }
                 }
             }
         });
@@ -169,6 +214,51 @@ impl App {
             self.hotspot = None;
         }
     }
+}
+
+/// Under the picture: is the live feed connected, what the pen is doing, pressure, and the top button's link.
+fn live_strip(ui: &mut egui::Ui, view: &PenView, recording: bool) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().interact_size.y = 20.0;
+        match (&view.live, &view.feed_problem) {
+            (Some(l), _) => {
+                dot(ui, FRESH);
+                let doing = match (l.in_range, l.touching, l.eraser) {
+                    (false, ..) => "pen away from the screen",
+                    (true, false, false) => "hovering",
+                    (true, false, true) => "eraser end hovering",
+                    (true, true, false) => "tip on the screen",
+                    (true, true, true) => "eraser end on the screen",
+                };
+                let source = if recording { "Recording (FACET_LIVE_REPLAY)" } else { "Live" };
+                let side = if l.side { ", side button held" } else { "" };
+                ui.label(RichText::new(format!("{source} \u{00B7} {doing}{side}")).color(TEXT));
+                ui.add_space(SP_LG);
+                let pressure = view.pressure().unwrap_or(0.0);
+                ui.label(meta("Pressure"));
+                let (rect, _) = ui.allocate_exact_size(vec2(180.0, 20.0), Sense::hover());
+                let track = Rect::from_center_size(rect.center(), vec2(rect.width(), 10.0));
+                ui.painter().rect_filled(track, 5.0, TRACK);
+                let mut fill = track;
+                fill.set_width(track.width() * pressure);
+                ui.painter().rect_filled(fill, 5.0, ACCENT);
+                ui.label(meta(format!("{:.0} %", pressure * 100.0)));
+            }
+            (None, problem) => {
+                dot(ui, TEXT_2);
+                ui.label(meta(match (view.connected, problem) {
+                    (true, _) => "Live feed connected. Nothing from the pen yet: bring it near the screen.".to_string(),
+                    (false, Some(why)) => format!("Live pen state is not shown. {why}"),
+                    (false, None) => "Live pen state is not shown.".to_string(),
+                }));
+            }
+        }
+        if let Some((awake, words)) = view.top_link() {
+            ui.add_space(SP_LG);
+            dot(ui, if awake { FRESH } else { WARNING });
+            ui.label(RichText::new(words).color(TEXT));
+        }
+    });
 }
 
 fn state_color(state: &State) -> Color32 {
@@ -277,7 +367,7 @@ fn leader(p: &egui::Painter, geo: &Geometry, h: Hotspot, selected: bool) {
     p.circle_stroke(a, 5.0, line(1.5, color));
 }
 
-fn draw_pen(p: &egui::Painter, g: &Geometry, view: &PenView, selected: Option<Hotspot>) {
+fn draw_pen(p: &egui::Painter, g: &Geometry, view: &PenView, selected: Option<Hotspot>, top_flash: bool) {
     let (x0, x1, cy, half) = (g.x0, g.x1, g.cy, g.half);
     let edge = |h: Hotspot| if selected == Some(h) { line(2.0, ACCENT) } else { line(1.0, BODY_EDGE) };
     let barrel = Rect::from_min_max(pos2(x0 + g.cone, cy - half), pos2(x1 - g.cap, cy + half));
@@ -291,12 +381,12 @@ fn draw_pen(p: &egui::Painter, g: &Geometry, view: &PenView, selected: Option<Ho
     let nib = g.cone * 0.26;
     let at = |x: f32| half * ((x - x0) / g.cone);
     p.add(Shape::convex_polygon(vec![pos2(x0 + nib, cy - at(x0 + nib)), pos2(x0 + g.cone, cy - half), pos2(x0 + g.cone, cy + half), pos2(x0 + nib, cy + at(x0 + nib))], BODY_DARK, edge(Hotspot::Tip)));
-    let tip_fill = if view.live.tip_down == Some(true) { ACCENT } else { TEXT_2 };
+    let tip_fill = if view.lit(Hotspot::Tip) { ACCENT } else { TEXT_2 };
     p.add(Shape::convex_polygon(vec![pos2(x0, cy), pos2(x0 + nib, cy - at(x0 + nib)), pos2(x0 + nib, cy + at(x0 + nib))], tip_fill, line(1.0, BODY_EDGE)));
 
     // Side button: the long flat key near the tip.
     let side = g.side_button();
-    p.rect_filled(side, 5.0, if view.live.side_down == Some(true) { ACCENT } else { BODY_DARK });
+    p.rect_filled(side, 5.0, if view.lit(Hotspot::Side) { ACCENT } else { BODY_DARK });
     p.rect_stroke(side, 5.0, edge(Hotspot::Side), StrokeKind::Outside);
 
     // Clip, ring and the tail: the tail is the eraser and, pressed, the top button.
@@ -306,22 +396,22 @@ fn draw_pen(p: &egui::Painter, g: &Geometry, view: &PenView, selected: Option<Ho
     let cap = g.cap_rect();
     let tail_selected = matches!(selected, Some(Hotspot::Top | Hotspot::Eraser));
     let r = egui::CornerRadius { nw: 2, sw: 2, ne: 14, se: 14 };
-    p.rect_filled(cap, r, if view.live.eraser == Some(true) { ACCENT } else { BODY_EDGE });
+    p.rect_filled(cap, r, if view.lit(Hotspot::Eraser) || top_flash { ACCENT } else { BODY_EDGE });
     p.rect_stroke(cap, r, if tail_selected { line(2.0, ACCENT) } else { line(1.0, TEXT_2) }, StrokeKind::Inside);
     p.rect_filled(Rect::from_min_max(pos2(cap.left() - 5.0, cy - half), pos2(cap.left(), cy + half)), 0.0, BODY_DARK);
 
-    // From status.json: the mode the pen is in, written on the barrel, and the last top-button gesture by the tail.
-    let quiet = if view.running { TEXT } else { TEXT_2 };
+    // The mode the pen is in, written on the barrel, and the last top-button gesture by the tail.
+    let quiet = if view.current() { TEXT } else { TEXT_2 };
     p.text(pos2(x0 + g.len() * 0.56, cy + 8.0), Align2::CENTER_CENTER, view.mode_line(), FontId::proportional(SIZE_BODY), quiet);
     if let Some(text) = view.last_top_line() {
         let a = g.anchor(Hotspot::Top);
         let at = pos2(a.x + 18.0, (g.callout(Hotspot::Top).bottom() + a.y) / 2.0);
-        p.circle_filled(pos2(at.x, at.y), 4.0, if view.running { FRESH } else { TEXT_2 });
+        p.circle_filled(pos2(at.x, at.y), 4.0, if view.current() { FRESH } else { TEXT_2 });
         p.text(pos2(at.x + 10.0, at.y), Align2::LEFT_CENTER, text, FontId::proportional(SIZE_META), quiet);
     }
-    // The seam: drawn only once the service reports live pen state (see `pen::PenLive`).
-    if view.live.in_range == Some(true) {
-        let pressure = view.live.pressure.unwrap_or(0.0).clamp(0.0, 1.0);
-        p.circle_stroke(pos2(x0, cy), 8.0 + 14.0 * pressure, line(1.5, ACCENT));
+    // From the live feed: a ring at the end that is near the screen, growing with pressure.
+    if let Some(end) = view.hovering() {
+        let x = if end == Hotspot::Eraser { x1 } else { x0 };
+        p.circle_stroke(pos2(x, cy), 8.0 + 14.0 * view.pressure().unwrap_or(0.0), line(1.5, ACCENT));
     }
 }

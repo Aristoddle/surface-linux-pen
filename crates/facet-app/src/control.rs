@@ -228,7 +228,7 @@ impl Control {
             Some((w, r)) => (w, Some(r.trim().to_string())),
             None => (spec, None),
         };
-        let mut c = Control::new(unit_name("joe"));
+        let mut c = Control::new(unit_name("user"));
         match word.trim() {
             "on" => c.observed = Some(Active::Active),
             "off" => c.observed = Some(Active::Inactive),
@@ -482,7 +482,7 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
 
-    const UNIT: &str = "facetd@joe.service";
+    const UNIT: &str = "facetd@user.service";
 
     fn out(code: i32, stdout: &str, stderr: &str) -> Result<Output, String> {
         Ok(Output { code: Some(code), stdout: stdout.into(), stderr: stderr.into() })
@@ -533,12 +533,12 @@ mod tests {
 
     #[test]
     fn command_lines_are_exact() {
-        assert_eq!(unit_name("joe"), UNIT);
+        assert_eq!(unit_name("user"), UNIT);
         assert_eq!(is_active_args(UNIT), ["is-active", UNIT]);
         assert_eq!(verb_args(Verb::Start, UNIT), ["start", UNIT]);
         assert_eq!(verb_args(Verb::Stop, UNIT), ["stop", UNIT]);
         assert_eq!(verb_args(Verb::Restart, UNIT), ["restart", UNIT]);
-        assert_eq!(command_line(&verb_args(Verb::Stop, UNIT)), "systemctl stop facetd@joe.service");
+        assert_eq!(command_line(&verb_args(Verb::Stop, UNIT)), "systemctl stop facetd@user.service");
     }
 
     #[test]
@@ -562,7 +562,7 @@ mod tests {
         assert_eq!(observed("inactive").state(), State::Off);
         assert_eq!(observed("activating").state(), State::Starting);
         assert_eq!(observed("deactivating").state(), State::Stopping);
-        assert!(matches!(observed("failed").state(), State::Failed(r) if r.contains("journalctl -u facetd@joe.service")));
+        assert!(matches!(observed("failed").state(), State::Failed(r) if r.contains("journalctl -u facetd@user.service")));
         assert!(matches!(observed("unknown").state(), State::Unavailable(r) if r.contains("is-active") && r.contains("unknown")));
     }
 
@@ -595,12 +595,12 @@ mod tests {
         let c = control.lock().unwrap().clone();
         assert_eq!(c.state(), State::On);
         assert_eq!(c.error(), None);
-        assert_eq!(*calls.lock().unwrap(), ["systemctl is-active facetd@joe.service", "systemctl start facetd@joe.service", "systemctl is-active facetd@joe.service"]);
+        assert_eq!(*calls.lock().unwrap(), ["systemctl is-active facetd@user.service", "systemctl start facetd@user.service", "systemctl is-active facetd@user.service"]);
     }
 
     #[test]
     fn a_refused_stop_shows_stderr_and_leaves_the_switch_where_systemd_says() {
-        let refused = "Failed to stop facetd@joe.service: Interactive authentication required.\nSee system logs and 'systemctl status facetd@joe.service' for details.\n";
+        let refused = "Failed to stop facetd@user.service: Interactive authentication required.\nSee system logs and 'systemctl status facetd@user.service' for details.\n";
         let (fake, calls) = Fake::new(vec![out(0, "active\n", ""), out(1, "", refused), out(0, "active\n", "")]);
         let control = Mutex::new(Control::new(UNIT));
         poll_once(&control, &fake);
@@ -609,7 +609,7 @@ mod tests {
         assert_eq!(c.state(), State::On, "still on: that is what systemd says");
         assert!(c.switch_on());
         assert_eq!(c.error(), Some((Verb::Stop, refused.trim())));
-        assert_eq!(calls.lock().unwrap()[1], "systemctl stop facetd@joe.service");
+        assert_eq!(calls.lock().unwrap()[1], "systemctl stop facetd@user.service");
         // the next request clears the old error
         let mut c = c;
         c.apply(Event::Requested(Verb::Stop));
@@ -619,7 +619,7 @@ mod tests {
 
     #[test]
     fn a_start_that_fails_ends_in_failed_with_the_reason() {
-        let why = "Job for facetd@joe.service failed because the control process exited with error code.";
+        let why = "Job for facetd@user.service failed because the control process exited with error code.";
         let (fake, _) = Fake::new(vec![out(1, "", why), out(3, "failed\n", "")]);
         let control = Mutex::new(observed("inactive"));
         run_verb(&control, &fake, Verb::Start);
@@ -639,14 +639,14 @@ mod tests {
         let control = Mutex::new(observed("active"));
         run_verb(&control, &fake, Verb::Restart);
         assert_eq!(control.lock().unwrap().state(), State::On);
-        assert_eq!(*calls.lock().unwrap(), ["systemctl restart facetd@joe.service", "systemctl is-active facetd@joe.service"]);
+        assert_eq!(*calls.lock().unwrap(), ["systemctl restart facetd@user.service", "systemctl is-active facetd@user.service"]);
     }
 
     #[test]
     fn failures_without_stderr_still_say_something() {
         let mut c = observed("active");
         c.apply(Event::Finished(Verb::Stop, out(1, "", "")));
-        assert_eq!(c.error().unwrap().1, "systemctl stop facetd@joe.service ended with exit code 1 and printed nothing.");
+        assert_eq!(c.error().unwrap().1, "systemctl stop facetd@user.service ended with exit code 1 and printed nothing.");
         c.apply(Event::Finished(Verb::Stop, Ok(Output { code: None, ..Default::default() })));
         assert!(c.error().unwrap().1.contains("a signal"));
         c.apply(Event::Finished(Verb::Stop, Err("could not run systemctl: No such file or directory".into())));
@@ -665,12 +665,12 @@ mod tests {
 
     #[test]
     fn availability_names_the_reason() {
-        assert_eq!(availability(true, "linux", Some("joe".into()), true), Ok(UNIT.to_string()));
-        assert!(availability(false, os_name("macos"), Some("joe".into()), true).unwrap_err().contains("This is macOS"));
+        assert_eq!(availability(true, "linux", Some("user".into()), true), Ok(UNIT.to_string()));
+        assert!(availability(false, os_name("macos"), Some("user".into()), true).unwrap_err().contains("This is macOS"));
         assert_eq!(os_name("freebsd"), "freebsd");
         assert!(availability(true, "linux", None, true).unwrap_err().contains("USER is not set"));
         assert!(availability(true, "linux", Some(String::new()), true).unwrap_err().contains("USER is not set"));
-        assert!(availability(true, "linux", Some("joe".into()), false).unwrap_err().contains("not found on PATH"));
+        assert!(availability(true, "linux", Some("user".into()), false).unwrap_err().contains("not found on PATH"));
     }
 
     #[test]
@@ -740,7 +740,7 @@ mod tests {
         h.request(Verb::Start);
         seen_rx.recv_timeout(Duration::from_secs(5)).expect("request handled");
         assert_eq!(h.snapshot().state(), State::On);
-        assert_eq!(calls.lock().unwrap()[..3], ["systemctl is-active facetd@joe.service", "systemctl start facetd@joe.service", "systemctl is-active facetd@joe.service"]);
+        assert_eq!(calls.lock().unwrap()[..3], ["systemctl is-active facetd@user.service", "systemctl start facetd@user.service", "systemctl is-active facetd@user.service"]);
         drop(h);
         gone_rx.recv_timeout(Duration::from_secs(5)).expect("the worker ends and drops its runner once the handle is gone");
     }
@@ -756,7 +756,7 @@ mod tests {
         run_verb(&control, &fake, Verb::Start);
         assert_eq!(
             *seen.lock().unwrap(),
-            [("systemctl start facetd@joe.service".to_string(), State::Starting), ("systemctl is-active facetd@joe.service".to_string(), State::Starting)],
+            [("systemctl start facetd@user.service".to_string(), State::Starting), ("systemctl is-active facetd@user.service".to_string(), State::Starting)],
             "never Off-and-tappable between the command and its readback"
         );
         assert_eq!(control.lock().unwrap().state(), State::On);
@@ -805,15 +805,15 @@ mod tests {
     fn detail_checks_systemd_against_the_status_file() {
         let healthy = crate::service::classify(Ok(Some(include_str!("../fixtures/status-healthy.json"))), 1_797_280_003_000);
         let stale = crate::service::classify(Ok(Some(include_str!("../fixtures/status-stale.json"))), 1_797_280_003_000);
-        assert_eq!(detail(&State::On, &healthy, UNIT), "facetd@joe.service \u{00B7} facetd 0.1.0 \u{00B7} status written 3 s ago");
+        assert_eq!(detail(&State::On, &healthy, UNIT), "facetd@user.service \u{00B7} facetd 0.1.0 \u{00B7} status written 3 s ago");
         assert!(detail(&State::On, &stale, UNIT).contains("but its status file was last written"));
         assert!(detail(&State::On, &Service::Missing, UNIT).contains("no status file yet"));
-        assert_eq!(detail(&State::Off, &healthy, UNIT), "facetd@joe.service is inactive. Its last status was written 3 s ago.");
+        assert_eq!(detail(&State::Off, &healthy, UNIT), "facetd@user.service is inactive. Its last status was written 3 s ago.");
         assert!(detail(&State::Off, &Service::Missing, UNIT).contains("plain pen"));
         assert_eq!(detail(&State::Unavailable("why".into()), &healthy, UNIT), "why");
         assert_eq!(detail(&State::Failed("because".into()), &healthy, UNIT), "because");
         // with stderr on show, the line under the headline does not repeat it
-        assert_eq!(Control::fake("failed: exit 1").unwrap().detail(&healthy), "systemd reports facetd@joe.service as failed.");
+        assert_eq!(Control::fake("failed: exit 1").unwrap().detail(&healthy), "systemd reports facetd@user.service as failed.");
         assert!(Control::fake("failed").unwrap().detail(&healthy).contains("journalctl"));
         assert!(Control::fake("on").unwrap().detail(&healthy).contains("facetd 0.1.0"));
     }

@@ -1,4 +1,4 @@
-//! Koma's Midnight Ink, from `lanzone-reader/design/tokens.v1.json` (themes.midnightInk, desktop scales).
+//! The Midnight Ink palette (dark canvas, one sky-blue accent), desktop scales.
 //! Accent means focus, selection and progress only; surfaces stay matte.
 
 use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle};

@@ -1,9 +1,11 @@
-//! The pen as the app describes it: four parts, what each does in plain words (taken from the config),
-//! and what `status.json` lets the picture highlight. No UI here; `ui/pen_page.rs` only draws this.
+//! The pen as the app describes it: four parts, what each does in a mode in plain words (taken from the
+//! config), and what the live feed and `status.json` let the picture show. No UI here; `ui/pen_page.rs` only
+//! draws this.
 
-use crate::edit::{EditModel, Gesture, GESTURES};
+use crate::edit::{self, EditModel, Gesture, TOP_GESTURES};
+use crate::live::{Feed, Snapshot};
 use crate::service::Service;
-use facet_core::{DragAction, Status};
+use facet_core::{DragAction, Mode, PenLive, Trigger};
 
 /// A part of the pen the user can tap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,64 +38,146 @@ impl Hotspot {
             _ => None,
         }
     }
-}
 
-/// Live pen state, for the picture to render from.
-///
-/// THE SEAM: status.json v1 carries none of this, so every field is None today and the picture draws no
-/// live state. When the service starts publishing a pen stream, fill these in `PenLive::from_status` (or
-/// from the stream's own reader) and the picture lights up; nothing else has to change.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct PenLive {
-    /// The pen is hovering within range of the screen.
-    pub in_range: Option<bool>,
-    /// The tip is touching the screen.
-    pub tip_down: Option<bool>,
-    /// Tip pressure, 0.0 to 1.0.
-    pub pressure: Option<f32>,
-    /// The side button is held.
-    pub side_down: Option<bool>,
-    /// The eraser end is the one near the screen.
-    pub eraser: Option<bool>,
-}
-
-impl PenLive {
-    /// Nothing live is reported yet: all None.
-    pub fn from_status(_status: Option<&Status>) -> PenLive {
-        PenLive::default()
+    /// The gestures of this part that can be bound.
+    pub fn gestures(self) -> &'static [Gesture] {
+        match self {
+            Hotspot::Side => &[Gesture::SideDouble],
+            Hotspot::Top => &TOP_GESTURES,
+            Hotspot::Tip | Hotspot::Eraser => &[],
+        }
     }
 
-    pub fn reports_anything(&self) -> bool {
-        *self != PenLive::default()
+    /// What touching the screen with this part does in `m` (the top button never touches the screen).
+    pub fn drag(self, m: &Mode) -> Option<DragAction> {
+        match self {
+            Hotspot::Tip => Some(m.tip_drag),
+            Hotspot::Side => Some(m.side_drag),
+            Hotspot::Eraser => Some(m.eraser_drag),
+            Hotspot::Top => None,
+        }
+    }
+
+    pub fn set_drag(self, m: &mut Mode, a: DragAction) {
+        match self {
+            Hotspot::Tip => m.tip_drag = a,
+            Hotspot::Side => m.side_drag = a,
+            Hotspot::Eraser => m.eraser_drag = a,
+            Hotspot::Top => {}
+        }
+    }
+
+    /// The question the drag choice answers.
+    pub fn drag_question(self) -> &'static str {
+        match self {
+            Hotspot::Tip => "What touching the screen with the tip does, with no button held.",
+            Hotspot::Side => "What happens when you hold the side button and drag the pen on the screen.",
+            Hotspot::Eraser => "What touching the screen with the eraser end does. Needs no Bluetooth, unlike the top button.",
+            Hotspot::Top => "",
+        }
+    }
+
+    /// The name of a drag choice on this part: "passthrough" is a different thing on each.
+    pub fn drag_title(self, a: DragAction) -> &'static str {
+        match (self, a) {
+            (Hotspot::Tip, DragAction::Passthrough) => "Click and draw",
+            (Hotspot::Side, DragAction::Passthrough) => "Right click",
+            (Hotspot::Eraser, DragAction::Passthrough) => "Erase",
+            (Hotspot::Top, _) => "",
+            (_, DragAction::Scroll) => "Pan",
+            (_, DragAction::Zoom) => "Zoom",
+        }
+    }
+
+    /// What the part's current drag choice does in `m`, in a sentence or two.
+    pub fn drag_explain(self, m: &Mode) -> &'static str {
+        let never_clicks = edit::never_clicks(m);
+        match self {
+            Hotspot::Tip => match m.tip_drag {
+                DragAction::Passthrough => "The pen clicks, drags and draws with pressure.",
+                DragAction::Scroll => "The tip pans the page and never clicks: a full switch, like a hand tool. Use the touchscreen or trackpad to click while in this mode.",
+                DragAction::Zoom => "The tip zooms (up = in, down = out) and never clicks: a full switch. Use the touchscreen or trackpad to click while in this mode.",
+            },
+            Hotspot::Side => match (m.side_drag, never_clicks) {
+                (DragAction::Passthrough, false) => "The side button stays what the hardware sends: a right click, or a right drag.",
+                (DragAction::Passthrough, true) => "Nothing: the tip never clicks in this mode, so side + tip does not right click either.",
+                (DragAction::Scroll, false) => "The page follows the pen, up/down and left/right. Side + tap without moving is still a right click.",
+                (DragAction::Zoom, false) => "Drag up to zoom in, down to zoom out (Ctrl + wheel). Side + tap without moving is still a right click.",
+                (DragAction::Scroll, true) => "The page follows the pen. Press the side button during a drag to switch to this, release to switch back.",
+                (DragAction::Zoom, true) => "Swipe up to zoom in, down to zoom out. Press the side button during a drag and the drag becomes a zoom; release and it is what the tip does again.",
+            },
+            Hotspot::Eraser => match m.eraser_drag {
+                DragAction::Passthrough => "Erases, as the pen does by itself.",
+                DragAction::Scroll => "The page follows the eraser end.",
+                DragAction::Zoom => "Up or right zooms in, down or left zooms out.",
+            },
+            Hotspot::Top => "",
+        }
     }
 }
 
-/// What the picture highlights, all of it from status.json.
+pub const DRAG_ACTIONS: [DragAction; 3] = [DragAction::Passthrough, DragAction::Scroll, DragAction::Zoom];
+
+/// What the picture shows: the mode and last gesture (from the live feed when it is connected, else from
+/// status.json), and the pen's live state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PenView {
-    /// False: the values below are last known, not current.
+    /// The pen service is running (status.json is fresh).
     pub running: bool,
+    /// The live feed is connected (or a recording is playing): `live` is the pen's present state.
+    pub connected: bool,
     /// The mode the pen is in: (name, label to show).
     pub mode: Option<(String, String)>,
     /// The last top-button gesture the service saw.
     pub last_top: Option<Gesture>,
-    pub live: PenLive,
+    /// The newest line of the feed, while connected.
+    pub live: Option<PenLive>,
+    /// Why there is no live state, when there is none.
+    pub feed_problem: Option<String>,
+    /// status.json's word on the top button, for when the feed is not connected: Some(false) = no device.
+    status_top_present: Option<bool>,
 }
 
-pub fn view(service: &Service) -> PenView {
+pub fn view(service: &Service, feed: &Snapshot, model: &EditModel) -> PenView {
     let status = service.status();
-    PenView {
-        running: service.running(),
-        mode: status.map(|s| (s.mode.clone(), if s.mode_label.is_empty() { s.mode.clone() } else { s.mode_label.clone() })),
-        last_top: status.and_then(|s| s.last_top.as_deref()).and_then(Gesture::from_key),
-        live: PenLive::from_status(status),
+    let connected = matches!(feed.feed, Feed::Live | Feed::Replay { .. });
+    let live = feed.latest.clone().filter(|_| connected);
+    let label = |name: &str| match status {
+        Some(s) if s.mode == name && !s.mode_label.is_empty() => s.mode_label.clone(),
+        _ => model.display_label(name),
+    };
+    let mode = match (&live, status) {
+        (Some(l), _) if !l.mode.is_empty() => Some((l.mode.clone(), label(&l.mode))),
+        (_, Some(s)) => Some((s.mode.clone(), label(&s.mode))),
+        _ => None,
+    };
+    let last_top = match &live {
+        Some(l) => l.last_top.as_deref(),
+        None => status.and_then(|s| s.last_top.as_deref()),
     }
+    .and_then(Gesture::from_key);
+    let feed_problem = match &feed.feed {
+        Feed::Unavailable(why) => Some(why.clone()),
+        Feed::Connecting => Some("Connecting to the live feed.".to_string()),
+        Feed::Live | Feed::Replay { .. } => None,
+    };
+    PenView { running: service.running(), connected, mode, last_top, live, feed_problem, status_top_present: status.map(|s| s.top_button.node.is_some()) }
 }
 
 impl PenView {
-    /// "Mode: Zoom", or what is known instead.
+    /// The values are current: from the feed, or from a fresh status file.
+    pub fn current(&self) -> bool {
+        self.live.is_some() || self.running
+    }
+
+    /// The mode's name as the config spells it, when known.
+    pub fn mode_name(&self) -> Option<&str> {
+        self.mode.as_ref().map(|(n, _)| n.as_str())
+    }
+
+    /// "Mode: Nav", or what is known instead.
     pub fn mode_line(&self) -> String {
-        match (&self.mode, self.running) {
+        match (&self.mode, self.current()) {
             (Some((_, label)), true) => format!("Mode: {label}"),
             (Some((_, label)), false) => format!("Last known mode: {label}"),
             (None, _) => "Mode unknown".to_string(),
@@ -103,83 +187,123 @@ impl PenView {
     /// "Last gesture: Double click" for the top button, or None when there is nothing to say.
     pub fn last_top_line(&self) -> Option<String> {
         let g = self.last_top?;
-        Some(if self.running { format!("Last gesture: {}", g.title()) } else { format!("Last known gesture: {}", g.title()) })
+        Some(if self.current() { format!("Last gesture: {}", g.title()) } else { format!("Last known gesture: {}", g.title()) })
+    }
+
+    /// The part is in use right now: the tip or the eraser end is on the screen, the side button is held.
+    /// The top button has no "held" state: the pen reports its gestures once, after release.
+    pub fn lit(&self, h: Hotspot) -> bool {
+        let Some(l) = &self.live else { return false };
+        match h {
+            Hotspot::Tip => l.touching && !l.eraser,
+            Hotspot::Eraser => l.touching && l.eraser,
+            Hotspot::Side => l.side,
+            Hotspot::Top => false,
+        }
+    }
+
+    /// Which end is within hover range of the screen, if either.
+    pub fn hovering(&self) -> Option<Hotspot> {
+        let l = self.live.as_ref().filter(|l| l.in_range)?;
+        Some(if l.eraser { Hotspot::Eraser } else { Hotspot::Tip })
+    }
+
+    /// The pressure apps receive, 0..=1, while the feed is connected.
+    pub fn pressure(&self) -> Option<f32> {
+        self.live.as_ref().map(|l| if l.touching { l.pressure.clamp(0.0, 1.0) } else { 0.0 })
+    }
+
+    /// The top button's Bluetooth link: (awake, the line to show). None when nothing reports it.
+    pub fn top_link(&self) -> Option<(bool, &'static str)> {
+        match (&self.live, self.status_top_present) {
+            (Some(l), _) if l.top_connected => Some((true, "Top button: connected")),
+            (Some(_), _) => Some((false, "Top button: asleep. One click wakes it.")),
+            (None, Some(true)) if self.running => Some((true, "Top button: connected")),
+            (None, Some(false)) if self.running => Some((false, "Top button: asleep. One click wakes it.")),
+            _ => None,
+        }
     }
 }
 
-pub const SIDE_ACTIONS: [DragAction; 3] = [DragAction::Passthrough, DragAction::Scroll, DragAction::Zoom];
+/// The mode the pen panel shows: the one picked by hand while it exists, else the pen's own mode, else the
+/// default. `picked` is dropped by the page when the pen's mode changes, so the panel follows the pen.
+pub fn shown_mode(model: &EditModel, picked: Option<&str>, pen_mode: Option<&str>) -> String {
+    [picked, pen_mode].into_iter().flatten().find(|n| model.draft.modes.contains_key(*n)).unwrap_or(&model.draft.default_mode).to_string()
+}
 
-pub fn side_title(a: DragAction) -> &'static str {
-    match a {
-        DragAction::Passthrough => "Right click",
-        DragAction::Scroll => "Scroll",
-        DragAction::Zoom => "Zoom",
+/// A trigger in two or three words, for the labels in the picture.
+fn brief(t: &Trigger, model: &EditModel) -> String {
+    let mut parts: Vec<String> = vec![];
+    if let Some(k) = &t.keys {
+        parts.push(k.clone());
+    }
+    if let Some(o) = &t.open {
+        parts.push(edit::OPEN_TARGETS.iter().find(|(v, _)| v == o).map(|(_, n)| n.to_string()).unwrap_or_else(|| o.clone()));
+    }
+    if t.run.is_some() {
+        parts.push("Command".to_string());
+    }
+    if let Some(g) = &t.goto {
+        parts.push(model.display_label(g));
+    }
+    match parts.len() {
+        0 => "Nothing".to_string(),
+        1 => parts.remove(0),
+        n => format!("{} +{}", parts[0], n - 1),
     }
 }
 
-/// What holding the side button and dragging does, in a sentence or two.
-pub fn side_explain(a: DragAction) -> &'static str {
-    match a {
-        DragAction::Passthrough => "The side button stays what the hardware sends: a right click.",
-        DragAction::Scroll => "The page follows the pen, up/down and left/right. Side + tap without moving is still a right click.",
-        DragAction::Zoom => "Drag up to zoom in, down to zoom out (Ctrl + wheel). Side + tap without moving is still a right click.",
-    }
-}
-
-/// What one top-button gesture does in `mode`, as a sentence.
-pub fn top_line(model: &EditModel, mode: &str, g: Gesture) -> String {
-    let default = &model.draft.default_mode;
-    let default_label = model.display_label(default);
-    let Some(m) = model.draft.modes.get(mode) else { return "This mode no longer exists.".to_string() };
-    if g == Gesture::Hold && mode != default {
-        return format!("Returns to {default_label} (safety rule).");
-    }
-    match g.goto(m) {
-        Some(target) if target == mode => format!("Stays in {}.", model.display_label(mode)),
-        Some(target) => format!("Switches to {}.", model.display_label(target)),
-        None if g == Gesture::Hold => format!("Does nothing here. In every other mode it returns to {default_label}."),
-        None => "Does nothing.".to_string(),
-    }
-}
-
-/// The engine's safety rule, in the words used everywhere in the app.
-pub fn safety_rule(default_label: &str) -> String {
-    format!("Holding the top button always returns to the default mode ({default_label}) from any other mode, whatever is configured. A mode can never trap the pen.")
-}
-
-/// The short line on a part's label in the picture, for the default mode.
-pub fn summary(model: &EditModel, h: Hotspot) -> String {
-    let default = model.draft.default_mode.clone();
-    let Some(m) = model.draft.modes.get(&default) else { return String::new() };
+/// The short line on a part's label in the picture, for `mode`.
+pub fn summary(model: &EditModel, mode: &str, h: Hotspot) -> String {
+    let Some(m) = model.draft.modes.get(mode) else { return String::new() };
+    let bound: Vec<String> = h.gestures().iter().filter_map(|g| g.trigger(m).map(|t| format!("{}: {}", g.short(), brief(t, model)))).collect();
     match h {
-        Hotspot::Tip => "Draws".to_string(),
-        Hotspot::Eraser => "Erases".to_string(),
-        Hotspot::Side => match m.side_drag {
-            DragAction::Passthrough => "Right click".to_string(),
-            DragAction::Scroll => "Hold + drag: scroll".to_string(),
-            DragAction::Zoom => "Hold + drag: zoom".to_string(),
-        },
+        Hotspot::Tip => match m.tip_drag {
+            DragAction::Passthrough => "Clicks and draws",
+            DragAction::Scroll => "Pans, never clicks",
+            DragAction::Zoom => "Zooms, never clicks",
+        }
+        .to_string(),
+        Hotspot::Eraser => match m.eraser_drag {
+            DragAction::Passthrough => "Erases",
+            DragAction::Scroll => "Pans",
+            DragAction::Zoom => "Zooms",
+        }
+        .to_string(),
+        Hotspot::Side => {
+            let drag = match (m.side_drag, edit::never_clicks(m)) {
+                (DragAction::Passthrough, false) => "Right click",
+                (DragAction::Passthrough, true) => "No drag",
+                (DragAction::Scroll, _) => "Held: pan",
+                (DragAction::Zoom, _) => "Held: zoom",
+            };
+            std::iter::once(drag.to_string()).chain(bound).collect::<Vec<_>>().join(" \u{00B7} ")
+        }
         Hotspot::Top => {
-            let set: Vec<String> = GESTURES
-                .iter()
-                .filter_map(|g| g.goto(m).map(|t| format!("{}: {}", g.short(), model.display_label(t))))
-                .collect();
-            if set.is_empty() {
+            if bound.is_empty() {
                 "No gesture set".to_string()
             } else {
-                set.join(" \u{00B7} ")
+                bound.join(" \u{00B7} ")
             }
         }
     }
 }
 
-/// What the tip and the eraser do. Fixed: the service passes them through and the config has no key for them.
-pub fn fixed_explain(h: Hotspot) -> &'static str {
-    match h {
-        Hotspot::Tip => "Draws. Touching the screen with the tip goes straight to the app: ink, tap and drag, with pressure.",
-        Hotspot::Eraser => "Erases. Flip the pen and touch the screen with this end: apps that support it erase.",
-        Hotspot::Side | Hotspot::Top => "",
+/// The rules of the mapping that are easy to trip over, stated plainly, from the config as drafted.
+pub fn rules(model: &EditModel) -> Vec<String> {
+    let default = &model.draft.default_mode;
+    let default_label = model.display_label(default);
+    let mut out: Vec<String> = model
+        .draft
+        .modes
+        .iter()
+        .filter(|(_, m)| edit::never_clicks(m))
+        .map(|(name, _)| format!("{} never clicks. Use the touchscreen or trackpad to click while in it.", model.display_label(name)))
+        .collect();
+    if model.draft.modes.len() > 1 {
+        out.push(format!("If top hold is unbound in a mode other than {default_label}, it returns to {default_label}: there is always a way back."));
     }
+    out
 }
 
 #[cfg(test)]
@@ -189,99 +313,190 @@ mod tests {
 
     const NOW: u64 = 1_797_280_003_000;
 
-    fn live_fixture() -> EditModel {
-        EditModel::new(Some(Config::parse(include_str!("../fixtures/facet.toml")).expect("live facet.toml parses")))
-    }
-
     fn sample() -> EditModel {
         EditModel::new(Some(Config::parse(include_str!("../fixtures/facet-sample.toml")).expect("fixture parses")))
     }
 
+    /// (default mode, the other mode) of the sample.
+    fn names(m: &EditModel) -> (String, String) {
+        let home = m.draft.default_mode.clone();
+        let other = m.mode_names().into_iter().find(|n| *n != home).expect("the sample has a second mode");
+        (home, other)
+    }
+
+    fn healthy() -> Service {
+        crate::service::classify(Ok(Some(include_str!("../fixtures/status-healthy.json"))), NOW)
+    }
+
+    fn feed(feed: Feed, latest: Option<PenLive>) -> Snapshot {
+        Snapshot { feed, latest, connections: 1, received: 1, rejected: 0, last_problem: None }
+    }
+
+    fn off() -> Snapshot {
+        feed(Feed::Unavailable("Nothing is listening.".into()), None)
+    }
+
     #[test]
-    fn hotspots_have_names_and_keys() {
+    fn hotspots_have_names_keys_and_gestures() {
         assert_eq!(Hotspot::ALL.map(Hotspot::title), ["Tip", "Side button", "Eraser end", "Top button"]);
         assert_eq!(["tip", "side", "eraser", "top"].map(|k| Hotspot::from_key(k).unwrap()), Hotspot::ALL);
         assert_eq!(Hotspot::from_key("clip"), None);
+        assert_eq!(Hotspot::Side.gestures(), [Gesture::SideDouble]);
+        assert_eq!(Hotspot::Top.gestures(), [Gesture::Single, Gesture::Double, Gesture::Hold]);
+        assert!(Hotspot::Tip.gestures().is_empty() && Hotspot::Eraser.gestures().is_empty());
+        // every gesture belongs to exactly one part
+        for g in edit::GESTURES {
+            assert_eq!(Hotspot::ALL.iter().filter(|h| h.gestures().contains(&g)).count(), 1);
+        }
     }
 
     #[test]
-    fn nothing_live_is_reported_yet() {
-        let healthy = crate::service::classify(Ok(Some(include_str!("../fixtures/status-healthy.json"))), NOW);
-        let live = PenLive::from_status(healthy.status());
-        assert_eq!(live, PenLive { in_range: None, tip_down: None, pressure: None, side_down: None, eraser: None });
-        assert!(!live.reports_anything());
-        assert!(PenLive { side_down: Some(false), ..Default::default() }.reports_anything());
+    fn each_part_edits_its_own_drag_setting() {
+        let mut m = Mode::default();
+        Hotspot::Tip.set_drag(&mut m, DragAction::Scroll);
+        Hotspot::Side.set_drag(&mut m, DragAction::Zoom);
+        Hotspot::Eraser.set_drag(&mut m, DragAction::Zoom);
+        Hotspot::Top.set_drag(&mut m, DragAction::Zoom);
+        assert_eq!((m.tip_drag, m.side_drag, m.eraser_drag), (DragAction::Scroll, DragAction::Zoom, DragAction::Zoom));
+        assert_eq!(Hotspot::ALL.map(|h| h.drag(&m)), [Some(DragAction::Scroll), Some(DragAction::Zoom), Some(DragAction::Zoom), None]);
+        assert_eq!(DRAG_ACTIONS.map(|a| Hotspot::Tip.drag_title(a)), ["Click and draw", "Pan", "Zoom"]);
+        assert_eq!(DRAG_ACTIONS.map(|a| Hotspot::Side.drag_title(a)), ["Right click", "Pan", "Zoom"]);
+        assert_eq!(DRAG_ACTIONS.map(|a| Hotspot::Eraser.drag_title(a)), ["Erase", "Pan", "Zoom"]);
+        assert!(Hotspot::Tip.drag_explain(&m).contains("never clicks"));
+        assert!(Hotspot::Side.drag_explain(&m).contains("during a drag"));
+        m.side_drag = DragAction::Passthrough;
+        assert!(Hotspot::Side.drag_explain(&m).starts_with("Nothing"), "no right click in a mode that never clicks");
+        assert!(Hotspot::Side.drag_explain(&Mode::default()).contains("right click"));
     }
 
     #[test]
-    fn the_view_comes_from_the_status_file() {
-        let healthy = crate::service::classify(Ok(Some(include_str!("../fixtures/status-healthy.json"))), NOW);
-        let v = view(&healthy);
-        assert!(v.running);
-        assert_eq!(v.mode, Some(("zoom".into(), "Zoom".into())));
+    fn without_the_feed_the_view_comes_from_the_status_file() {
+        let m = sample();
+        let v = view(&healthy(), &off(), &m);
+        assert!(v.running && !v.connected && v.current());
+        let st = healthy().status().unwrap().clone();
+        assert_eq!(v.mode, Some((st.mode.clone(), st.mode_label.clone())));
         assert_eq!(v.last_top, Some(Gesture::Double));
-        assert_eq!(v.mode_line(), "Mode: Zoom");
+        assert_eq!(v.mode_line(), format!("Mode: {}", st.mode_label));
         assert_eq!(v.last_top_line().as_deref(), Some("Last gesture: Double click"));
+        assert_eq!(v.feed_problem.as_deref(), Some("Nothing is listening."));
+        assert!(Hotspot::ALL.iter().all(|h| !v.lit(*h)), "nothing is lit without the feed");
+        assert_eq!((v.pressure(), v.hovering()), (None, None));
+        assert_eq!(v.top_link(), Some((true, "Top button: connected")));
 
-        let stale = view(&crate::service::classify(Ok(Some(include_str!("../fixtures/status-stale.json"))), NOW));
-        assert!(!stale.running);
-        assert_eq!(stale.mode_line(), "Last known mode: Ink");
-        assert!(stale.last_top_line().is_none_or(|l| l.starts_with("Last known gesture")));
+        let stale = view(&crate::service::classify(Ok(Some(include_str!("../fixtures/status-stale.json"))), NOW), &off(), &m);
+        assert!(!stale.running && !stale.current());
+        assert!(stale.mode_line().starts_with("Last known mode: "));
+        assert_eq!(stale.top_link(), None, "a stale file says nothing about now");
 
-        let none = view(&Service::Missing);
+        let none = view(&Service::Missing, &feed(Feed::Connecting, None), &m);
         assert_eq!((none.mode.clone(), none.last_top), (None, None));
         assert_eq!(none.mode_line(), "Mode unknown");
         assert_eq!(none.last_top_line(), None);
+        assert!(none.feed_problem.is_some());
+
+        let asleep = crate::service::classify(Ok(Some(include_str!("../fixtures/status-config-error.json"))), NOW);
+        assert_eq!(view(&asleep, &off(), &m).top_link().map(|t| t.0), Some(false));
+    }
+
+    #[test]
+    fn the_live_feed_wins_over_the_status_file() {
+        let m = sample();
+        let (home, other) = names(&m);
+        let st = healthy().status().unwrap().clone();
+        // The status file (written every few seconds) still names one mode; the feed already names the other.
+        let feed_mode = if st.mode == home { other.clone() } else { home.clone() };
+        let line = PenLive { in_range: true, touching: true, side: true, pressure: 0.6, mode: feed_mode.clone(), last_top: Some("top_hold".into()), top_seq: 3, top_connected: false, ..Default::default() };
+        let v = view(&healthy(), &feed(Feed::Live, Some(line.clone())), &m);
+        assert!(v.connected);
+        assert_eq!(v.mode, Some((feed_mode.clone(), m.display_label(&feed_mode))));
+        assert_eq!(v.mode_name(), Some(feed_mode.as_str()));
+        assert_eq!(v.last_top, Some(Gesture::Hold));
+        assert_eq!((v.lit(Hotspot::Tip), v.lit(Hotspot::Side), v.lit(Hotspot::Eraser), v.lit(Hotspot::Top)), (true, true, false, false));
+        assert_eq!(v.pressure(), Some(0.6));
+        assert_eq!(v.hovering(), Some(Hotspot::Tip));
+        assert_eq!(v.top_link(), Some((false, "Top button: asleep. One click wakes it.")), "the feed knows the link is down although the file says grabbed");
+        assert_eq!(v.feed_problem, None);
+
+        let eraser = PenLive { eraser: true, side: false, ..line.clone() };
+        let v = view(&healthy(), &feed(Feed::Replay { done: true }, Some(eraser)), &m);
+        assert_eq!((v.lit(Hotspot::Tip), v.lit(Hotspot::Eraser), v.lit(Hotspot::Side)), (false, true, false));
+        assert_eq!(v.hovering(), Some(Hotspot::Eraser));
+
+        let hover = PenLive { touching: false, pressure: 0.4, top_connected: true, ..line.clone() };
+        let v = view(&Service::Missing, &feed(Feed::Live, Some(hover)), &m);
+        assert_eq!(v.pressure(), Some(0.0), "no pressure while hovering");
+        assert!(!v.lit(Hotspot::Tip) && v.current());
+        assert_eq!(v.mode_line(), format!("Mode: {}", m.display_label(&feed_mode)));
+        assert_eq!(v.top_link(), Some((true, "Top button: connected")));
+
+        // a line kept from a connection that has since dropped is not the present
+        let dropped = view(&healthy(), &feed(Feed::Unavailable("closed".into()), Some(line)), &m);
+        assert!(!dropped.connected && dropped.live.is_none());
+        assert_eq!(dropped.mode_name(), Some(st.mode.as_str()));
     }
 
     #[test]
     fn an_unknown_gesture_key_is_not_highlighted() {
         let text = include_str!("../fixtures/status-healthy.json").replace("top_double", "top_triple");
-        assert_eq!(view(&crate::service::classify(Ok(Some(&text)), NOW)).last_top, None);
+        assert_eq!(view(&crate::service::classify(Ok(Some(&text)), NOW), &off(), &sample()).last_top, None);
     }
 
     #[test]
-    fn the_installed_config_reads_in_plain_words() {
-        let m = live_fixture();
-        assert_eq!(summary(&m, Hotspot::Tip), "Draws");
-        assert_eq!(summary(&m, Hotspot::Eraser), "Erases");
-        assert_eq!(summary(&m, Hotspot::Side), "Hold + drag: scroll");
-        assert_eq!(summary(&m, Hotspot::Top), "Double: Zoom");
-        assert_eq!(top_line(&m, "ink", Gesture::Single), "Does nothing.");
-        assert_eq!(top_line(&m, "ink", Gesture::Double), "Switches to Zoom.");
-        assert_eq!(top_line(&m, "ink", Gesture::Hold), "Does nothing here. In every other mode it returns to Ink.");
-        // outside the default mode Hold is the safety rule, whatever the file says
-        assert_eq!(top_line(&m, "zoom", Gesture::Hold), "Returns to Ink (safety rule).");
-        assert_eq!(top_line(&m, "zoom", Gesture::Double), "Switches to Ink.");
-        assert_eq!(top_line(&m, "gone", Gesture::Single), "This mode no longer exists.");
+    fn the_panel_follows_the_pen_unless_a_mode_is_picked() {
+        let m = sample();
+        let (home, other) = names(&m);
+        assert_eq!(shown_mode(&m, None, None), home);
+        assert_eq!(shown_mode(&m, None, Some(&other)), other);
+        assert_eq!(shown_mode(&m, Some(&home), Some(&other)), home);
+        assert_eq!(shown_mode(&m, Some("gone"), Some(&other)), other, "a picked mode that was deleted is ignored");
+        assert_eq!(shown_mode(&m, None, Some("gone")), home);
     }
 
     #[test]
-    fn summaries_follow_edits() {
+    fn the_default_config_reads_in_plain_words() {
+        let m = sample();
+        let (home, other) = names(&m);
+        let (home_label, other_label) = (m.display_label(&home), m.display_label(&other));
+        assert_eq!(summary(&m, &home, Hotspot::Tip), "Clicks and draws");
+        assert_eq!(summary(&m, &home, Hotspot::Eraser), "Erases");
+        assert_eq!(summary(&m, &home, Hotspot::Side), format!("Right click \u{00B7} Double: {other_label}"));
+        assert_eq!(summary(&m, &home, Hotspot::Top), "Double: Pen panel \u{00B7} Hold: Print");
+        assert_eq!(summary(&m, &other, Hotspot::Tip), "Pans, never clicks");
+        assert_eq!(summary(&m, &other, Hotspot::Eraser), "Zooms");
+        assert_eq!(summary(&m, &other, Hotspot::Side), format!("Held: zoom \u{00B7} Double: {home_label}"));
+        assert_eq!(summary(&m, "gone", Hotspot::Tip), "");
+        let rules = rules(&m);
+        assert_eq!(rules.len(), 2);
+        assert!(rules[0].starts_with(&format!("{other_label} never clicks.")));
+        assert!(rules[1].contains(&format!("it returns to {home_label}")));
+    }
+
+    #[test]
+    fn summaries_and_rules_follow_edits() {
         let mut m = sample();
-        let d = m.draft.default_mode.clone();
-        let mode = m.draft.modes.get_mut(&d).unwrap();
+        let (home, other) = names(&m);
+        let mode = m.draft.modes.get_mut(&other).unwrap();
+        mode.tip_drag = DragAction::Passthrough;
+        mode.side_drag = DragAction::Scroll;
+        (mode.side_double, mode.top_single, mode.top_double, mode.top_hold) = (None, None, None, None);
+        assert_eq!(summary(&m, &other, Hotspot::Side), "Held: pan");
+        assert_eq!(summary(&m, &other, Hotspot::Top), "No gesture set");
+        assert_eq!(rules(&m).len(), 1, "no mode is a full switch any more");
+        let mode = m.draft.modes.get_mut(&other).unwrap();
+        mode.tip_drag = DragAction::Zoom;
         mode.side_drag = DragAction::Passthrough;
-        for g in GESTURES {
-            g.set_goto(mode, None);
-        }
-        assert_eq!(summary(&m, Hotspot::Side), "Right click");
-        assert_eq!(summary(&m, Hotspot::Top), "No gesture set");
-        let mode = m.draft.modes.get_mut(&d).unwrap();
-        mode.side_drag = DragAction::Zoom;
-        Gesture::Single.set_goto(mode, Some("precise"));
-        Gesture::Hold.set_goto(mode, Some(&d));
-        assert_eq!(summary(&m, Hotspot::Side), "Hold + drag: zoom");
-        assert_eq!(summary(&m, Hotspot::Top), "Single: Precise \u{00B7} Hold: Ink");
-        assert_eq!(top_line(&m, &d, Gesture::Hold), "Stays in Ink.");
-    }
-
-    #[test]
-    fn wording() {
-        assert_eq!(SIDE_ACTIONS.map(side_title), ["Right click", "Scroll", "Zoom"]);
-        assert!(side_explain(DragAction::Scroll).contains("still a right click"));
-        assert!(safety_rule("Ink").contains("always returns to the default mode (Ink)"));
-        assert!(fixed_explain(Hotspot::Tip).starts_with("Draws"));
-        assert!(fixed_explain(Hotspot::Eraser).starts_with("Erases"));
+        Gesture::Single.set_keys(mode, "ctrl+z");
+        Gesture::Single.set_run(mode, "true");
+        Gesture::Single.set_goto(mode, Some(&home));
+        Gesture::Hold.set_run(mode, "true");
+        assert_eq!(summary(&m, &other, Hotspot::Tip), "Zooms, never clicks");
+        assert_eq!(summary(&m, &other, Hotspot::Side), "No drag");
+        assert_eq!(summary(&m, &other, Hotspot::Top), "Single: ctrl+z +2 \u{00B7} Hold: Command");
+        // a config with one mode has no way-back rule to state
+        let mut one = sample();
+        one.draft.modes.get_mut(&home).unwrap().side_double = None;
+        assert_eq!(one.delete_mode(&other), Ok(()));
+        assert!(rules(&one).is_empty());
     }
 }

@@ -1,0 +1,17 @@
+# Surface Laptop 1/2 pen digitizer (N-trig 1B96:0979 behind Intel IPTS), as re-emitted by facetd's "Facet Stylus".
+# Install to /etc/libwacom/. Sensor size from /usr/share/iptsd/surface-laptop-1+2.conf (28.53 x 19.02 cm), in mm.
+# This only describes the device to the desktop; nothing here is Wacom hardware.
+
+[Device]
+Name=Surface Laptop pen (Facet)
+ModelName=
+Class=ISDV4
+DeviceMatch=usb|1b96|0979
+Width=285
+Height=190
+IntegratedIn=Display;System;
+Styli=@facet-surface-pen;
+
+[Features]
+Stylus=true
+Touch=false

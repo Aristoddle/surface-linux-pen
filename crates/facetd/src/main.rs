@@ -11,10 +11,15 @@
 
 use evdev::uinput::VirtualDevice;
 use evdev::{
-    AbsInfo, AbsoluteAxisCode, AttributeSet, Device, EventType, InputEvent, KeyCode, PropType, RelativeAxisCode,
+    AbsInfo, AbsoluteAxisCode, AttributeSet, BusType, Device, EventType, InputEvent, InputId, KeyCode, PropType,
+    RelativeAxisCode,
     UinputAbsSetup,
 };
-use facet_core::{Config, DeviceStatus, Engine, Geometry, Out, Raw, Status, Top};
+use facet_core::{Config, DeviceStatus, Engine, Geometry, Out, PenLive, Raw, Status, Top};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::{Arc, Mutex};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -23,6 +28,7 @@ const STYLUS_PREFIX: &str = "IPTSD Virtual Stylus";
 const TOP_NAME: &str = "Surface Pen Keyboard";
 const CLONE_NAME: &str = "Facet Stylus";
 const POINTER_NAME: &str = "Facet Pointer";
+const KEYS_NAME: &str = "Facet Keys";
 
 enum Msg {
     StylusAttached { node: String, abs: Vec<(AbsoluteAxisCode, AbsInfo)>, keys: Vec<KeyCode>, props: Vec<PropType> },
@@ -141,6 +147,7 @@ fn build_clone(
     abs: &[(AbsoluteAxisCode, AbsInfo)],
     keys: &[KeyCode],
     props: &[PropType],
+    src: Option<InputId>,
 ) -> std::io::Result<VirtualDevice> {
     let mut k = AttributeSet::<KeyCode>::new();
     keys.iter().for_each(|c| k.insert(*c));
@@ -148,6 +155,12 @@ fn build_clone(
     props.iter().for_each(|c| p.insert(*c));
     let name = vname(CLONE_NAME);
     let mut b = VirtualDevice::builder()?.name(&name).with_keys(&k)?.with_properties(&p)?;
+    // Carry the real digitizer's vendor:product, so the desktop can describe the clone truthfully (libwacom entry
+    // packaging/libwacom/). The bus is USB because libwacom cannot match iptsd's BUS_VIRTUAL. Without this the clone
+    // had evdev's placeholder id 1234:5678 and GNOME called it an unknown tablet with a tilt pen and two buttons.
+    if let Some(id) = src {
+        b = b.input_id(InputId::new(BusType::BUS_USB, id.vendor(), id.product(), id.version()));
+    }
     for (code, info) in abs {
         b = b.with_absolute_axis(&UinputAbsSetup::new(*code, *info))?;
     }
@@ -178,6 +191,13 @@ fn build_pointer(abs: &[(AbsoluteAxisCode, AbsInfo)]) -> std::io::Result<Virtual
         }
     }
     b.build()
+}
+
+/// A plain keyboard for user-bound chords (`keys = "ctrl+shift+s"`).
+fn build_keyboard() -> std::io::Result<VirtualDevice> {
+    let mut keys = AttributeSet::<KeyCode>::new();
+    facet_core::keys::all_codes().into_iter().for_each(|c| keys.insert(KeyCode::new(c)));
+    VirtualDevice::builder()?.name(&vname(KEYS_NAME)).with_keys(&keys)?.build()
 }
 
 struct Wheel {
@@ -319,9 +339,38 @@ fn main() {
     }
     std::thread::spawn(move || follow_top(tx, grab));
 
+    // Live feed: clients connect to live.sock and read one PenLive JSON line per change.
+    let clients: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(vec![]));
+    {
+        let path = a.status_dir.join(facet_core::live::LIVE_SOCKET);
+        let _ = std::fs::remove_file(&path);
+        match UnixListener::bind(&path) {
+            Ok(l) => {
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666));
+                let clients = clients.clone();
+                std::thread::spawn(move || {
+                    for s in l.incoming().flatten() {
+                        let _ = s.set_write_timeout(Some(Duration::from_millis(20)));
+                        if let Ok(mut c) = clients.lock() {
+                            c.push(s);
+                        }
+                    }
+                });
+            }
+            Err(e) => log(format!("live feed disabled: cannot bind {}: {e}", path.display())),
+        }
+    }
+    let mut maxes = (9600f32, 7200f32, 4096f32);
+    let mut top_seq = 0u64;
+    let mut last_live = Instant::now();
+    let mut last_keys = (false, false, false, false);
+
     let mut clone: Option<VirtualDevice> = None;
     let mut pointer: Option<VirtualDevice> = None;
     let mut wheel = Wheel { acc_v: 0, acc_h: 0 };
+    let mut ctrl_down = false;
+    let mut keyboard: Option<VirtualDevice> = if grab { build_keyboard().map_err(|e| log(format!("cannot create {KEYS_NAME}: {e}"))).ok() } else { None };
+    let (mut session_seq, mut session_open, mut session_run) = (0u64, None::<String>, None::<String>);
     let mut status = Status {
         version: facet_core::status::STATUS_VERSION,
         facetd_version: env!("CARGO_PKG_VERSION").into(),
@@ -338,21 +387,38 @@ fn main() {
     log(format!("started ({}), config {}", if grab { "grab" } else { "observe" }, a.config.display()));
 
     loop {
-        let msg = rx.recv_timeout(Duration::from_millis(250));
+        // A pending hover click or tool change needs the clock: tick fast only while one is waiting.
+        let msg = rx.recv_timeout(Duration::from_millis(if engine.wants_fast_tick() { 15 } else { 250 }));
         let t = now_ms();
         let mut outs: Vec<Out> = vec![];
+        let mut live_force = false;
+        let mut frame_seen = false;
         match msg {
             Ok(Msg::StylusAttached { node, abs, keys, props }) => {
                 // New device instance (first start, resume, iptsd restart): fresh engine state, same config.
                 engine = Engine::new(engine.config().clone(), geometry(&abs), t);
+                if let Some((_, i)) = abs.iter().find(|(c, _)| *c == AbsoluteAxisCode::ABS_PRESSURE) {
+                    engine.set_pressure_max(i.maximum());
+                }
+                let max_of = |code: AbsoluteAxisCode, d: f32| {
+                    abs.iter().find(|(c, _)| *c == code).map(|(_, i)| i.maximum() as f32).filter(|m| *m > 0.0).unwrap_or(d)
+                };
+                maxes = (
+                    max_of(AbsoluteAxisCode::ABS_X, 9600.0),
+                    max_of(AbsoluteAxisCode::ABS_Y, 7200.0),
+                    max_of(AbsoluteAxisCode::ABS_PRESSURE, 4096.0),
+                );
+                live_force = true;
                 if grab {
-                    clone = match build_clone(&abs, &keys, &props) {
+                    let src_id = Device::open(&node).ok().map(|d| d.input_id());
+                    clone = match build_clone(&abs, &keys, &props, src_id) {
                         Ok(c) => Some(c),
                         Err(e) => {
                             log(format!("cannot create {CLONE_NAME}: {e}"));
                             None
                         }
                     };
+                    ctrl_down = false; // a new pointer device starts with nothing held
                     pointer = match build_pointer(&abs) {
                         Ok(p) => Some(p),
                         Err(e) => {
@@ -369,6 +435,13 @@ fn main() {
             }
             Ok(Msg::StylusDetached) => {
                 log("stylus detached");
+                if ctrl_down {
+                    // never leave Ctrl held if the pen vanishes mid-zoom
+                    if let Some(p) = pointer.as_mut() {
+                        let _ = p.emit(&[InputEvent::new(EventType::KEY.0, KeyCode::KEY_LEFTCTRL.0, 0)]);
+                    }
+                    ctrl_down = false;
+                }
                 clone = None;
                 status.stylus = DeviceStatus::default();
                 dirty = true;
@@ -376,6 +449,7 @@ fn main() {
             Ok(Msg::StylusEvent(raw)) => {
                 if raw.kind == 0 {
                     status.frames += 1;
+                    frame_seen = true;
                 }
                 outs = engine.on_stylus(raw, t);
             }
@@ -391,6 +465,8 @@ fn main() {
             Ok(Msg::Top(g)) => {
                 log(format!("{} in mode {}", g.name(), engine.mode()));
                 status.last_top = Some(g.name().into());
+                top_seq += 1;
+                live_force = true;
                 outs = engine.on_top(g, t);
                 dirty = true;
             }
@@ -434,15 +510,43 @@ fn main() {
                     status.wheel_steps += 1;
                     if let Some(p) = pointer.as_mut() {
                         let key = EventType::KEY.0;
-                        if ctrl {
-                            let _ = p.emit(&[InputEvent::new(key, KeyCode::KEY_LEFTCTRL.0, 1)]);
+                        // Ctrl is held for the WHOLE zoom drag and released at DragEnd. Pressing and releasing it
+                        // around each wheel step lost the modifier on most steps (measured 2026-12-14 in the
+                        // playground: 13 of 84 sampled zoom steps arrived with Ctrl, the rest panned).
+                        if ctrl != ctrl_down {
+                            let _ = p.emit(&[InputEvent::new(key, KeyCode::KEY_LEFTCTRL.0, ctrl as i32)]);
+                            ctrl_down = ctrl;
                         }
                         let _ = p.emit(&wheel.events(v, h));
-                        if ctrl {
-                            let _ = p.emit(&[InputEvent::new(key, KeyCode::KEY_LEFTCTRL.0, 0)]);
-                        }
                     } else {
                         log(format!("would wheel v={v} h={h} ctrl={ctrl}"));
+                    }
+                }
+                Out::Chord(codes) => {
+                    let key = EventType::KEY.0;
+                    match keyboard.as_mut() {
+                        Some(k) => {
+                            let down: Vec<InputEvent> = codes.iter().map(|c| InputEvent::new(key, *c, 1)).collect();
+                            let up: Vec<InputEvent> = codes.iter().rev().map(|c| InputEvent::new(key, *c, 0)).collect();
+                            if let Err(e) = k.emit(&down).and_then(|_| k.emit(&up)) {
+                                log(format!("chord not sent: {e}"));
+                            }
+                        }
+                        None => log(format!("would press keys {codes:?}")),
+                    }
+                }
+                Out::Session { open, run } => {
+                    session_seq += 1;
+                    session_open = open;
+                    session_run = run;
+                    live_force = true;
+                }
+                Out::DragEnd => {
+                    if ctrl_down {
+                        if let Some(p) = pointer.as_mut() {
+                            let _ = p.emit(&[InputEvent::new(EventType::KEY.0, KeyCode::KEY_LEFTCTRL.0, 0)]);
+                        }
+                        ctrl_down = false;
                     }
                 }
                 Out::PointerTo { x, y } => {
@@ -467,7 +571,36 @@ fn main() {
                     status.mode = to;
                     status.mode_label = label;
                     dirty = true;
+                    live_force = true;
                 }
+            }
+        }
+
+        let pv = engine.pen();
+        let keys = (pv.in_range, pv.touch, pv.side, pv.rubber);
+        if live_force || keys != last_keys || (frame_seen && last_live.elapsed() >= Duration::from_millis(16)) {
+            last_keys = keys;
+            last_live = Instant::now();
+            let line = PenLive {
+                t_ms: t,
+                in_range: pv.in_range,
+                touching: pv.touch,
+                eraser: pv.rubber,
+                side: pv.side,
+                pressure: (pv.pressure as f32 / maxes.2).clamp(0.0, 1.0),
+                x: (pv.x as f32 / maxes.0).clamp(0.0, 1.0),
+                y: (pv.y as f32 / maxes.1).clamp(0.0, 1.0),
+                mode: engine.mode().to_string(),
+                last_top: status.last_top.clone(),
+                top_seq,
+                top_connected: status.top_button.node.is_some(),
+                session_seq,
+                session_open: session_open.clone(),
+                session_run: session_run.clone(),
+            }
+            .to_line();
+            if let Ok(mut c) = clients.lock() {
+                c.retain_mut(|s| s.write_all(line.as_bytes()).is_ok());
             }
         }
 
