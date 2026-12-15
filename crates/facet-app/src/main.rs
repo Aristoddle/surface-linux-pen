@@ -4,6 +4,7 @@
 mod clip;
 mod control;
 mod edit;
+mod hero;
 mod live;
 mod nav;
 mod paths;
@@ -24,14 +25,14 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     let shot = paths::os_env("FACET_SHOT").filter(|s| !s.is_empty());
-    // Window sizes are in desktop points; the UI is zoomed by `scale`, so size the window to keep the same layout.
-    let scale = paths::ui_scale(paths::os_env, cfg!(target_os = "linux"));
-    let [w, h] = paths::window_size(paths::os_env).unwrap_or([1100.0, 800.0]);
+    // Sized for a desktop at scale 1.0; `ui::App` corrects the zoom and the size once the real scale is known.
+    let scale = paths::ui_scale(paths::os_env, cfg!(target_os = "linux"), 1.0);
+    let [w, h] = paths::window_size(paths::os_env).unwrap_or(paths::WINDOW);
     let viewport = egui::ViewportBuilder::default()
         .with_title("Facet")
         .with_app_id("dev.facet.App")
         .with_inner_size([w * scale, h * scale])
-        .with_min_inner_size([760.0 * scale, 560.0 * scale])
+        .with_min_inner_size([paths::WINDOW_MIN[0], paths::WINDOW_MIN[1]])
         // A screenshot run must not take focus from whatever the user is doing.
         .with_active(shot.is_none());
     #[allow(unused_mut)]

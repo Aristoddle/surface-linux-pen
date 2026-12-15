@@ -399,6 +399,8 @@ impl App {
                 ui.label(RichText::new("Facet").size(SIZE_DISPLAY).strong());
                 ui.add_space(SP_MD);
                 match &view.mode {
+                    // The Pen page marks the pen's mode on its own tabs.
+                    Some(_) if self.page == Page::Pen => {}
                     Some((name, label)) => {
                         let current = view.current();
                         egui::Frame::new()
@@ -410,8 +412,11 @@ impl App {
                                 ui.label(meta(if current { "Mode" } else { "Last known mode" }));
                                 ui.label(RichText::new(label).size(SIZE_SECTION).strong().color(if current { TEXT } else { TEXT_2 }));
                             });
-                        let home = if *name == default_mode { "this is the default mode".to_string() } else { format!("default is {default_mode}") };
-                        ui.label(meta(format!("{name} \u{00B7} {home}")));
+                        // The Pen page marks the pen's mode on its own tabs.
+                        if self.page != Page::Pen {
+                            let home = if *name == default_mode { "this is the default mode".to_string() } else { format!("default is {default_mode}") };
+                            ui.label(meta(format!("{name} \u{00B7} {home}")));
+                        }
                     }
                     None => {
                         ui.label(RichText::new("Mode unknown").color(TEXT_2));
@@ -988,8 +993,36 @@ fn system_page(ui: &mut egui::Ui, source: &Source, s: &SystemInfo) {
 
 // ---------- frame ----------
 
+/// Once, when the desktop's own scale is known: set the zoom that brings the UI to its intended size and size the
+/// window for it.
+fn fit_scale(ctx: &egui::Context) {
+    let id = egui::Id::new("facet-scale-fitted");
+    let step: u8 = ctx.data(|d| d.get_temp(id)).unwrap_or(0);
+    let Some(native) = ctx.native_pixels_per_point() else { return };
+    match step {
+        0 => ctx.set_zoom_factor(paths::ui_scale(paths::os_env, cfg!(target_os = "linux"), native)),
+        // A frame later, so the size is asked for in points of the new zoom.
+        // Wait for the window's first real size, then one more frame so the new zoom is in effect.
+        1 if ctx.screen_rect().width() > 5000.0 => {
+            ctx.request_repaint();
+            return;
+        }
+        1 => {
+            let [w, h] = paths::window_size(paths::os_env).unwrap_or(paths::WINDOW);
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
+            if std::env::var_os("FACET_DEBUG_SCALE").is_some() {
+                eprintln!("scale: native {native} zoom {} ppp {} screen {:?}", ctx.zoom_factor(), ctx.pixels_per_point(), ctx.screen_rect());
+            }
+        }
+        _ => return,
+    }
+    ctx.data_mut(|d| d.insert_temp(id, step + 1));
+    ctx.request_repaint();
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        fit_scale(ctx);
         self.poll();
         self.live_shown.store(matches!(self.page, Page::Pen | Page::Trainer), Ordering::Relaxed);
         self.header(ctx);

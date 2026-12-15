@@ -253,6 +253,27 @@ fn brief(t: &Trigger, model: &EditModel) -> String {
     }
 }
 
+/// The rows of a part's label in the picture, for `mode`: (when, what happens). "Touch" and "Hold" are what the
+/// part does on the screen; the rest are its bindable gestures.
+pub fn chip_rows(model: &EditModel, mode: &str, h: Hotspot) -> Vec<(&'static str, String)> {
+    let Some(m) = model.draft.modes.get(mode) else { return vec![] };
+    let mut rows = vec![];
+    if let Some(a) = h.drag(m) {
+        let nothing = h == Hotspot::Side && a == DragAction::Passthrough && edit::never_clicks(m);
+        rows.push((if h == Hotspot::Side { "Hold" } else { "Touch" }, if nothing { "Nothing".to_string() } else { h.drag_title(a).to_string() }));
+    }
+    for g in h.gestures() {
+        let what = match g.trigger(m) {
+            Some(t) => brief(t, model),
+            // An unbound hold away from the default mode is the way back.
+            None if *g == Gesture::Hold && !model.is_default(mode) => model.display_label(&model.draft.default_mode),
+            None => "Nothing".to_string(),
+        };
+        rows.push((g.short(), what));
+    }
+    rows
+}
+
 /// The short line on a part's label in the picture, for `mode`.
 pub fn summary(model: &EditModel, mode: &str, h: Hotspot) -> String {
     let Some(m) = model.draft.modes.get(mode) else { return String::new() };
@@ -470,6 +491,25 @@ mod tests {
         assert_eq!(rules.len(), 2);
         assert!(rules[0].starts_with(&format!("{other_label} never clicks.")));
         assert!(rules[1].contains(&format!("it returns to {home_label}")));
+    }
+
+    #[test]
+    fn the_picture_labels_say_when_and_what() {
+        let mut m = sample();
+        let (home, other) = names(&m);
+        let (home_label, other_label) = (m.display_label(&home), m.display_label(&other));
+        let rows = |m: &EditModel, mode: &str, h| chip_rows(m, mode, h).into_iter().map(|(a, b)| format!("{a}={b}")).collect::<Vec<_>>().join(", ");
+        assert_eq!(rows(&m, &home, Hotspot::Tip), "Touch=Click and draw");
+        assert_eq!(rows(&m, &home, Hotspot::Side), format!("Hold=Right click, Double={other_label}"));
+        assert_eq!(rows(&m, &home, Hotspot::Eraser), "Touch=Erase");
+        assert_eq!(rows(&m, &home, Hotspot::Top), "Single=Nothing, Double=Pen panel, Hold=Print");
+        assert_eq!(rows(&m, &other, Hotspot::Tip), "Touch=Pan");
+        assert_eq!(rows(&m, &other, Hotspot::Side), format!("Hold=Zoom, Double={home_label}"));
+        m.draft.modes.get_mut(&other).unwrap().top_hold = None;
+        assert!(rows(&m, &other, Hotspot::Top).ends_with(&format!("Hold={home_label}")), "an unbound hold away from home goes home");
+        m.draft.modes.get_mut(&other).unwrap().side_drag = DragAction::Passthrough;
+        assert!(rows(&m, &other, Hotspot::Side).starts_with("Hold=Nothing"));
+        assert!(chip_rows(&m, "gone", Hotspot::Tip).is_empty());
     }
 
     #[test]

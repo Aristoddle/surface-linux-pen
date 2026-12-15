@@ -20,16 +20,20 @@ pub fn config_path(env: impl Fn(&str) -> Option<String>) -> PathBuf {
     }
 }
 
-/// UI scale applied on top of what the desktop reports. `FACET_SCALE` wins (clamped to 0.75..=3.0).
-/// Default 1.5 on Linux: the Surface Laptop panel is about 201 px per inch and GNOME runs it at scale 1.0,
-/// so nothing else scales the app. Elsewhere the desktop already scales, so 1.0.
-pub fn ui_scale(env: impl Fn(&str) -> Option<String>, is_linux: bool) -> f32 {
+/// UI scale applied on top of what the desktop reports (`native`). `FACET_SCALE` wins (clamped to 0.75..=3.0).
+/// On Linux the app makes up what the desktop leaves short of 1.5: the Surface Laptop panel is about 201 px per
+/// inch, and GNOME may run it at 1.0, 1.33 or more. Elsewhere the desktop already scales, so 1.0.
+pub fn ui_scale(env: impl Fn(&str) -> Option<String>, is_linux: bool, native: f32) -> f32 {
     match env("FACET_SCALE").and_then(|v| v.trim().parse::<f32>().ok()) {
         Some(v) if v.is_finite() && v > 0.0 => v.clamp(0.75, 3.0),
-        _ if is_linux => 1.5,
+        _ if is_linux && native.is_finite() && native > 0.0 => (1.5 / native).clamp(1.0, 1.5),
         _ => 1.0,
     }
 }
+
+/// The window's size in UI points when nothing else is asked for, and the smallest it may be.
+pub const WINDOW: [f32; 2] = [1100.0, 800.0];
+pub const WINDOW_MIN: [f32; 2] = [860.0, 600.0];
 
 /// `FACET_WINDOW=WxH` in UI points (development and screenshots, e.g. `1504x1003` = the Surface panel at 1.5).
 pub fn window_size(env: impl Fn(&str) -> Option<String>) -> Option<[f32; 2]> {
@@ -89,14 +93,18 @@ mod tests {
 
     #[test]
     fn ui_scale_defaults_per_os_and_honours_a_sane_override() {
-        assert_eq!(ui_scale(env(&[]), true), 1.5);
-        assert_eq!(ui_scale(env(&[]), false), 1.0);
-        assert_eq!(ui_scale(env(&[("FACET_SCALE", "2")]), false), 2.0);
-        assert_eq!(ui_scale(env(&[("FACET_SCALE", "1.25")]), true), 1.25);
-        assert_eq!(ui_scale(env(&[("FACET_SCALE", "9")]), true), 3.0);
-        assert_eq!(ui_scale(env(&[("FACET_SCALE", "0.1")]), true), 0.75);
+        assert_eq!(ui_scale(env(&[]), true, 1.0), 1.5);
+        assert_eq!(ui_scale(env(&[]), false, 1.0), 1.0);
+        // A desktop that already scales gets only the difference, and never less than 1.
+        assert!((ui_scale(env(&[]), true, 4.0 / 3.0) - 1.125).abs() < 0.001);
+        assert_eq!(ui_scale(env(&[]), true, 2.0), 1.0);
+        assert_eq!(ui_scale(env(&[]), false, 2.0), 1.0);
+        assert_eq!(ui_scale(env(&[("FACET_SCALE", "2")]), false, 1.0), 2.0);
+        assert_eq!(ui_scale(env(&[("FACET_SCALE", "1.25")]), true, 1.0), 1.25);
+        assert_eq!(ui_scale(env(&[("FACET_SCALE", "9")]), true, 1.0), 3.0);
+        assert_eq!(ui_scale(env(&[("FACET_SCALE", "0.1")]), true, 1.0), 0.75);
         for bad in ["", "abc", "0", "-2", "NaN"] {
-            assert_eq!(ui_scale(env(&[("FACET_SCALE", bad)]), true), 1.5, "{bad}");
+            assert_eq!(ui_scale(env(&[("FACET_SCALE", bad)]), true, 1.0), 1.5, "{bad}");
         }
     }
 
