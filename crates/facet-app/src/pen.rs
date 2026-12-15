@@ -310,6 +310,91 @@ pub fn summary(model: &EditModel, mode: &str, h: Hotspot) -> String {
     }
 }
 
+/// One row of a gesture's action list. Rows toggle on their own (a trigger can hold keys, a command, a window
+/// and a mode switch together), except the mode switches, of which a gesture holds at most one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Clears everything.
+    Nothing,
+    /// Switch to this mode. A name that is no mode (a hand-edited file) still gets a row, so it can be seen.
+    Goto(String),
+    Keys,
+    Run,
+    /// Open this window (a value of `edit::OPEN_TARGETS`, or whatever a hand-edited file holds).
+    Open(String),
+}
+
+/// The rows for gesture `g` in `m`: Nothing, one Switch per mode, Keys, Run, one Open per window.
+pub fn action_list(g: Gesture, m: &Mode, modes: &[String]) -> Vec<Action> {
+    let mut rows = vec![Action::Nothing];
+    rows.extend(modes.iter().cloned().map(Action::Goto));
+    if let Some(c) = g.goto(m).filter(|c| !modes.iter().any(|n| n == c)) {
+        rows.push(Action::Goto(c.to_string()));
+    }
+    rows.extend([Action::Keys, Action::Run]);
+    rows.extend(edit::OPEN_TARGETS.iter().map(|(v, _)| Action::Open(v.to_string())));
+    if let Some(o) = g.open(m).filter(|o| !edit::OPEN_TARGETS.iter().any(|(v, _)| v == o)) {
+        rows.push(Action::Open(o.to_string()));
+    }
+    rows
+}
+
+impl Action {
+    /// The row's words. `label` turns a mode name into its label; `this` is the mode being edited.
+    pub fn title(&self, this: &str, label: impl Fn(&str) -> String) -> String {
+        match self {
+            Action::Nothing => "Nothing".to_string(),
+            Action::Goto(n) if n == this => format!("Switch to {} (this mode)", label(n)),
+            Action::Goto(n) => format!("Switch to {}", label(n)),
+            Action::Keys => "Press keys\u{2026}".to_string(),
+            Action::Run => "Run a command\u{2026}".to_string(),
+            Action::Open(v) => match edit::OPEN_TARGETS.iter().find(|(o, _)| o == v) {
+                Some((_, name)) => format!("Open the {}", name.to_lowercase()),
+                None => format!("Open \u{201C}{v}\u{201D}"),
+            },
+        }
+    }
+
+    /// The row is on in `m`.
+    pub fn on(&self, g: Gesture, m: &Mode) -> bool {
+        match self {
+            Action::Nothing => g.trigger(m).is_none(),
+            Action::Goto(n) => g.goto(m) == Some(n.as_str()),
+            Action::Keys => g.keys(m).is_some(),
+            Action::Run => g.run(m).is_some(),
+            Action::Open(v) => g.open(m) == Some(v.as_str()),
+        }
+    }
+
+    /// A row with a text field that opens under it: 0 = keys, 1 = command.
+    pub fn field(&self) -> Option<usize> {
+        match self {
+            Action::Keys => Some(0),
+            Action::Run => Some(1),
+            _ => None,
+        }
+    }
+
+    /// Tap the row. Nothing clears all; an on row turns off; an off Switch or Open row turns on (a Switch replaces
+    /// the previous one). An off Keys or Run row stays off: it only opens its field, and typing turns it on.
+    pub fn tap(&self, g: Gesture, m: &mut Mode) {
+        let on = self.on(g, m);
+        match self {
+            Action::Nothing => {
+                g.set_goto(m, None);
+                g.set_keys(m, "");
+                g.set_run(m, "");
+                g.set_open(m, None);
+            }
+            Action::Goto(n) => g.set_goto(m, (!on).then_some(n.as_str())),
+            Action::Keys if on => g.set_keys(m, ""),
+            Action::Run if on => g.set_run(m, ""),
+            Action::Keys | Action::Run => {}
+            Action::Open(v) => g.set_open(m, (!on).then_some(v.as_str())),
+        }
+    }
+}
+
 /// The rules of the mapping that are easy to trip over, stated plainly, from the config as drafted.
 pub fn rules(model: &EditModel) -> Vec<String> {
     let default = &model.draft.default_mode;
@@ -510,6 +595,71 @@ mod tests {
         m.draft.modes.get_mut(&other).unwrap().side_drag = DragAction::Passthrough;
         assert!(rows(&m, &other, Hotspot::Side).starts_with("Hold=Nothing"));
         assert!(chip_rows(&m, "gone", Hotspot::Tip).is_empty());
+    }
+
+    #[test]
+    fn a_gesture_lists_nothing_each_mode_keys_command_and_open() {
+        let m = sample();
+        let (home, other) = names(&m);
+        let modes = m.mode_names();
+        let mode = &m.draft.modes[&home];
+        let label = |n: &str| m.display_label(n);
+        let rows = action_list(Gesture::Single, mode, &modes);
+        assert_eq!(rows.len(), 1 + modes.len() + 3);
+        assert_eq!(rows[0], Action::Nothing);
+        assert_eq!(rows[rows.len() - 3..], [Action::Keys, Action::Run, Action::Open("panel".into())]);
+        let titles: Vec<String> = rows.iter().map(|a| a.title(&home, label)).collect();
+        assert!(titles.contains(&format!("Switch to {}", m.display_label(&other))));
+        assert!(titles.contains(&format!("Switch to {} (this mode)", m.display_label(&home))));
+        assert_eq!(titles[titles.len() - 3..], ["Press keys\u{2026}", "Run a command\u{2026}", "Open the pen panel"]);
+        assert_eq!(rows.iter().filter_map(Action::field).collect::<Vec<_>>(), [0, 1]);
+        // the sample's home mode: top single unbound, top double opens the panel
+        let on = |g: Gesture| rows.iter().filter(|a| a.on(g, mode)).cloned().collect::<Vec<_>>();
+        assert_eq!(on(Gesture::Single), [Action::Nothing]);
+        assert_eq!(on(Gesture::Double), [Action::Open("panel".into())]);
+    }
+
+    #[test]
+    fn a_hand_edited_goto_or_window_still_gets_a_row() {
+        let mut m = Mode::default();
+        Gesture::Single.set_goto(&mut m, Some("gone"));
+        Gesture::Single.set_open(&mut m, Some("dock"));
+        let rows = action_list(Gesture::Single, &m, &["click".to_string()]);
+        assert!(rows.contains(&Action::Goto("gone".into())) && rows.contains(&Action::Open("dock".into())));
+        assert_eq!(Action::Open("dock".into()).title("click", str::to_string), "Open \u{201C}dock\u{201D}");
+        Action::Goto("gone".into()).tap(Gesture::Single, &mut m);
+        assert_eq!(Gesture::Single.goto(&m), None, "tapping it clears it");
+        assert!(!action_list(Gesture::Single, &m, &["click".to_string()]).contains(&Action::Goto("gone".into())));
+    }
+
+    #[test]
+    fn rows_toggle_on_their_own_and_nothing_clears_all() {
+        let g = Gesture::Hold;
+        let mut m = Mode::default();
+        Action::Goto("nav".into()).tap(g, &mut m);
+        Action::Open("panel".into()).tap(g, &mut m);
+        g.set_keys(&mut m, "ctrl+z");
+        g.set_run(&mut m, "true");
+        assert!([Action::Goto("nav".into()), Action::Open("panel".into()), Action::Keys, Action::Run].iter().all(|a| a.on(g, &m)));
+        assert!(!Action::Nothing.on(g, &m));
+        // one switch at a time: picking another replaces it, the other actions stay
+        Action::Goto("click".into()).tap(g, &mut m);
+        assert_eq!(g.goto(&m), Some("click"));
+        assert!(!Action::Goto("nav".into()).on(g, &m) && Action::Keys.on(g, &m));
+        // an on row turns off, the rest stay
+        Action::Keys.tap(g, &mut m);
+        assert_eq!((g.keys(&m), g.run(&m), g.open(&m)), (None, Some("true"), Some("panel")));
+        Action::Open("panel".into()).tap(g, &mut m);
+        assert_eq!(g.open(&m), None);
+        // an off text row only opens its field
+        Action::Keys.tap(g, &mut m);
+        assert_eq!(g.keys(&m), None);
+        Action::Nothing.tap(g, &mut m);
+        assert_eq!(g.trigger(&m), None);
+        assert!(Action::Nothing.on(g, &m));
+        Action::Goto("click".into()).tap(g, &mut m);
+        Action::Goto("click".into()).tap(g, &mut m);
+        assert_eq!(g.trigger(&m), None, "tapping the on switch again turns it off");
     }
 
     #[test]

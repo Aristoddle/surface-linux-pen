@@ -1,6 +1,6 @@
 //! The Pen page, which is the pen panel a top double-click opens. The pen itself is the page: a rendered picture
 //! with one label per part saying what that part does in the shown mode, joined to the part by a thin line. A part
-//! lights up while it is in use (from the live feed). Tapping a part or its label opens that part's settings in a
+//! is tinted flat cyan while it is in use or near the screen (from the live feed), or selected. Tapping a part or its label opens that part's settings in a
 //! panel on the right; the pen stays in view. Rendering only: states come from `control`, words from `pen`, the
 //! picture from `hero`, edits go through `edit`.
 
@@ -25,7 +25,17 @@ const LABEL_PAD: f32 = 14.0;
 const ROW_H: f32 = 25.0;
 /// Width of the "when" column in a label ("Single", "Double", "Touch").
 const WHEN_W: f32 = 56.0;
-const FADE: f32 = 0.14;
+/// The flat tint over a part: in use, near the screen or selected; and under the mouse.
+const TINT_ON: f32 = 0.6;
+const TINT_HOVER: f32 = 0.3;
+
+/// How a part is drawn this frame.
+#[derive(Clone, Copy, PartialEq)]
+enum Mark {
+    Plain,
+    Hover,
+    On,
+}
 
 impl App {
     pub(super) fn pen_page(&mut self, ui: &mut egui::Ui) {
@@ -57,9 +67,8 @@ impl App {
         let room = ui.available_rect_before_wrap();
         let (whole, _) = ui.allocate_exact_size(vec2(room.width(), room.height().max(430.0)), Sense::hover());
         let panel_w = PANEL_W.min(whole.width() * 0.5);
-        // The picture gives way smoothly when the panel opens or closes.
-        let open = ui.ctx().animate_bool_with_time(ui.id().with("pen-panel-open"), self.hotspot.is_some(), FADE);
-        let stage = Rect::from_min_max(whole.min, pos2(whole.right() - (panel_w + SP_XL) * open, whole.bottom()));
+        let right = if self.hotspot.is_some() { whole.right() - panel_w - SP_XL } else { whole.right() };
+        let stage = Rect::from_min_max(whole.min, pos2(right, whole.bottom()));
         self.stage(ui, stage, &view, &shown, flashing);
         if self.hotspot.is_some() {
             self.part_panel(ui, Rect::from_min_max(pos2(whole.right() - panel_w, whole.top()), whole.max), &view, &shown);
@@ -161,29 +170,33 @@ impl App {
         let p = ui.painter().clone();
         let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         p.image(textures.base.id(), picture, whole, Color32::WHITE);
-        let level = |ui: &egui::Ui, key: &str, i: usize, on: bool| ui.ctx().animate_bool_with_time(ui.id().with((key, i)), on, FADE);
-        let mut glow = [0.0f32; 4];
+        let mut marks = [Mark::Plain; 4];
         for (i, h) in Hotspot::ALL.iter().enumerate() {
             let lit = view.lit(*h) || (*h == Hotspot::Top && flashing);
-            let strong = level(ui, "pen-strong", i, lit || self.hotspot == Some(*h));
-            let soft = level(ui, "pen-soft", i, hovered == Some(*h));
-            // The end that is near the screen glows faintly even before it touches.
-            let near = level(ui, "pen-near", i, view.hovering() == Some(*h));
-            glow[i] = strong.max(soft * 0.45).max(near * 0.3);
-            if glow[i] > 0.0 {
-                let (mask, halo) = &textures.parts[i];
-                p.image(halo.id(), picture, whole, ACCENT.gamma_multiply(0.55 * glow[i]));
-                p.image(mask.id(), picture, whole, ACCENT.gamma_multiply(0.38 * glow[i]));
-            }
+            // The end that is near the screen counts as in use: it is the end about to touch.
+            marks[i] = if lit || view.hovering() == Some(*h) || self.hotspot == Some(*h) {
+                Mark::On
+            } else if hovered == Some(*h) {
+                Mark::Hover
+            } else {
+                Mark::Plain
+            };
+            let strength = match marks[i] {
+                Mark::On => TINT_ON,
+                Mark::Hover => TINT_HOVER,
+                Mark::Plain => continue,
+            };
+            p.image(textures.parts[i].id(), picture, whole, ACCENT.gamma_multiply(strength));
         }
 
         // Leader lines: straight where the label is over or under its part, one elbow where it is not.
         for i in 0..count {
             let rect = label_rect(i);
             let to = hero::anchor(picture, i);
-            let color = mix(TEXT_2.gamma_multiply(0.55), ACCENT, glow[i]);
+            let on = marks[i] != Mark::Plain;
+            let color = if on { ACCENT } else { TEXT_2.gamma_multiply(0.55) };
             if wide {
-                let stroke = line(1.0 + 0.6 * glow[i], color);
+                let stroke = line(if on { 1.5 } else { 1.0 }, color);
                 let edge = if rect.center().y < to.y { rect.bottom() } else { rect.top() };
                 let from = pos2(to.x.clamp(rect.left() + 18.0, rect.right() - 18.0), edge);
                 if (from.x - to.x).abs() < 0.5 {
@@ -195,18 +208,18 @@ impl App {
                     p.line_segment([pos2(to.x, turn), to], stroke);
                 }
             }
-            if wide || glow[i] > 0.0 {
-                p.circle_filled(to, 4.5 + 1.5 * glow[i], CANVAS);
-                p.circle_stroke(to, 4.5 + 1.5 * glow[i], line(1.5, color));
+            if wide || on {
+                p.circle_filled(to, 4.5, CANVAS);
+                p.circle_stroke(to, 4.5, line(1.5, color));
             }
-            if glow[i] > 0.5 {
+            if marks[i] == Mark::On {
                 p.circle_filled(to, 2.0, ACCENT);
             }
         }
 
         for (i, h) in Hotspot::ALL.iter().enumerate() {
             let asleep = (*h == Hotspot::Top).then(|| view.top_link()).flatten().is_some_and(|(awake, _)| !awake);
-            paint_label(&p, label_rect(i), h.title(), asleep.then_some("asleep"), &rows[i], glow[i], self.hotspot == Some(*h));
+            paint_label(&p, label_rect(i), h.title(), asleep.then_some("asleep"), &rows[i], marks[i]);
         }
 
         let recording = matches!(self.live.source(), live::Source::Replay(_));
@@ -323,19 +336,19 @@ fn tab(ui: &mut egui::Ui, selected: bool, here: bool, label: &str, size: f32) ->
     response
 }
 
-fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-    Color32::from_rgba_premultiplied(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()), f(a.a(), b.a()))
-}
-
-/// One part's label: its name small on top, then a row per thing it does (when, what).
-fn paint_label(p: &egui::Painter, rect: Rect, title: &str, state: Option<&str>, rows: &[(&'static str, String)], glow: f32, selected: bool) {
-    p.rect_filled(rect, R_CARD, mix(SURFACE, ELEVATED, glow));
-    p.rect_stroke(rect, R_CARD, line(if selected { 1.5 } else { 1.0 }, mix(SEPARATOR, ACCENT, if selected { 1.0 } else { glow * 0.7 })), StrokeKind::Inside);
+/// One part's label: its name small on top, then a row per thing it does (when, what). A cyan outline when its
+/// part is marked: thick for in use or selected, thin under the mouse.
+fn paint_label(p: &egui::Painter, rect: Rect, title: &str, state: Option<&str>, rows: &[(&'static str, String)], mark: Mark) {
+    p.rect_filled(rect, R_CARD, SURFACE);
+    let edge = match mark {
+        Mark::On => line(2.0, ACCENT),
+        Mark::Hover => line(1.0, ACCENT),
+        Mark::Plain => line(1.0, SEPARATOR),
+    };
+    p.rect_stroke(rect, R_CARD, edge, StrokeKind::Inside);
     let left = rect.left() + LABEL_PAD;
     let mut y = rect.top() + LABEL_PAD;
-    p.text(pos2(left, y), Align2::LEFT_TOP, title.to_uppercase(), FontId::proportional(11.5), mix(TEXT_2, ACCENT, glow));
+    p.text(pos2(left, y), Align2::LEFT_TOP, title.to_uppercase(), FontId::proportional(11.5), if mark == Mark::On { ACCENT } else { TEXT_2 });
     if let Some(state) = state {
         p.text(pos2(rect.right() - LABEL_PAD, y), Align2::RIGHT_TOP, state, FontId::proportional(11.5), WARNING);
     }
@@ -413,8 +426,7 @@ fn switch(ui: &mut egui::Ui, on: bool, enabled: bool, state: &State) -> egui::Re
     let radius = rect.height() / 2.0;
     p.rect_filled(rect, radius, fill);
     p.rect_stroke(rect, radius, line(1.5, edge), StrokeKind::Inside);
-    let at = ui.ctx().animate_bool_with_time(response.id.with("knob"), on, FADE);
-    let x = rect.left() + radius + (rect.width() - radius * 2.0) * at;
+    let x = if on { rect.right() - radius } else { rect.left() + radius };
     p.circle_filled(pos2(x, rect.center().y), radius - 6.0, knob);
     response
 }

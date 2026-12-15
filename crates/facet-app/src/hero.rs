@@ -1,24 +1,24 @@
 //! The pen picture on the Pen page: a Blender render (`art/render_pen_hero.py`, packed by `art/pack_hero.py`),
-//! one mask and one soft glow per part so the page can light a part in the theme's accent, and where each part
-//! sits in the picture.
+//! one mask per part so the page can tint a part flat in the theme's accent, and where each part sits in the
+//! picture.
 
 use eframe::egui::{self, pos2, ColorImage, Pos2, Rect, TextureHandle, TextureOptions};
 
 include!("../assets/hero/hero.rs");
 
 static BASE: &[u8] = include_bytes!("../assets/hero/base.png");
-/// (mask, glow) per part, in `pen::Hotspot::ALL` order.
-static PARTS: [(&[u8], &[u8]); 4] = [
-    (include_bytes!("../assets/hero/tip.png"), include_bytes!("../assets/hero/tip-glow.png")),
-    (include_bytes!("../assets/hero/side.png"), include_bytes!("../assets/hero/side-glow.png")),
-    (include_bytes!("../assets/hero/eraser.png"), include_bytes!("../assets/hero/eraser-glow.png")),
-    (include_bytes!("../assets/hero/top.png"), include_bytes!("../assets/hero/top-glow.png")),
+/// One mask per part, in `pen::Hotspot::ALL` order.
+static PARTS: [&[u8]; 4] = [
+    include_bytes!("../assets/hero/tip.png"),
+    include_bytes!("../assets/hero/side.png"),
+    include_bytes!("../assets/hero/eraser.png"),
+    include_bytes!("../assets/hero/top.png"),
 ];
 
 #[derive(Clone)]
 pub struct Hero {
     pub base: TextureHandle,
-    pub parts: [(TextureHandle, TextureHandle); 4],
+    pub parts: [TextureHandle; 4],
 }
 
 fn colour(bytes: &[u8]) -> ColorImage {
@@ -40,7 +40,7 @@ pub fn get(ctx: &egui::Context) -> Hero {
         return h;
     }
     let tex = |name: &str, image: ColorImage| ctx.load_texture(name, image, TextureOptions::LINEAR);
-    let hero = Hero { base: tex("pen", colour(BASE)), parts: PARTS.map(|(m, g)| (tex("pen-part", mask(m)), tex("pen-glow", mask(g)))) };
+    let hero = Hero { base: tex("pen", colour(BASE)), parts: PARTS.map(|m| tex("pen-part", mask(m))) };
     ctx.data_mut(|d| d.insert_temp(id, hero.clone()));
     hero
 }
@@ -70,9 +70,8 @@ mod tests {
     fn the_picture_and_its_masks_are_one_size_and_every_part_is_inside_it() {
         let base = colour(BASE);
         assert!((base.size[0] as f32 / base.size[1] as f32 - ASPECT).abs() < 0.01);
-        for (i, (m, g)) in PARTS.iter().enumerate() {
+        for (i, m) in PARTS.iter().enumerate() {
             assert_eq!(mask(m).size, base.size, "mask {i}");
-            assert_eq!(mask(g).size, base.size, "glow {i}");
             let [x, y] = ANCHORS[i];
             let [x0, y0, x1, y1] = BOXES[i];
             assert!(x0 < x1 && y0 < y1 && x0 >= 0.0 && y1 <= 1.0);
