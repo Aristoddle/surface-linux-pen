@@ -4,6 +4,7 @@
 
 mod bindings;
 mod pen_page;
+mod pressure_page;
 mod trainer_page;
 
 use crate::control;
@@ -809,6 +810,7 @@ fn side_double_cost(ui: &mut egui::Ui, mode: &Mode) {
 
 // ---------- tuning ----------
 
+#[allow(dead_code)]
 fn tuning_page(ui: &mut egui::Ui, t: &mut Tuning) {
     let defaults = Tuning::default();
     card(ui, |ui| {
@@ -875,6 +877,7 @@ fn tuning_page(ui: &mut egui::Ui, t: &mut Tuning) {
 }
 
 /// The tip-feel curve as the service will apply it (`edit::pressure_curve` = `Tuning::map_pressure`).
+#[allow(dead_code)]
 fn pressure_preview(ui: &mut egui::Ui, t: &Tuning) {
     use egui::{pos2, vec2, Align2, Shape};
     ui.label(meta("Preview: what apps receive"));
@@ -1056,7 +1059,7 @@ impl eframe::App for App {
             }
             (Page::Advanced, Advanced::Modes) => self.modes_page(ui),
             (Page::Advanced, Advanced::Tuning) => {
-                self.page_scroll().show(ui, |ui| tuning_page(ui, &mut self.model.draft.tuning));
+                self.page_scroll().show(ui, |ui| self.pressure_page(ui));
             }
             (Page::System, _) => {
                 self.page_scroll().show(ui, |ui| system_page(ui, &self.sys_source, &self.sys));
