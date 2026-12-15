@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Loaded {
-    /// No file yet. The app starts from the built-in defaults; the first Save creates it.
+    /// No file yet. The app starts from the built-in defaults; the first change creates it.
     Missing,
     Valid(Config),
     /// The file exists but `Config::parse` rejects it.
@@ -57,17 +57,18 @@ pub enum SaveError {
     Io(String),
 }
 
+/// The reason alone, worded to follow "Not saved: ".
 impl std::fmt::Display for SaveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SaveError::Invalid(e) => write!(f, "not saved, the config is invalid: {e}"),
-            SaveError::RoundTrip(e) => write!(f, "not saved, the file would not read back the same: {e}"),
-            SaveError::Io(e) => write!(f, "not saved: {e}"),
+            SaveError::Invalid(e) => write!(f, "the config is invalid: {e}"),
+            SaveError::RoundTrip(e) => write!(f, "the file would not read back the same: {e}"),
+            SaveError::Io(e) => write!(f, "{e}"),
         }
     }
 }
 
-/// The exact text Save writes, or the reason nothing may be written.
+/// The exact text a write puts in the file, or the reason nothing may be written.
 pub fn render(cfg: &Config) -> Result<String, SaveError> {
     cfg.validate().map_err(SaveError::Invalid)?;
     let text = cfg.to_toml();
@@ -78,7 +79,7 @@ pub fn render(cfg: &Config) -> Result<String, SaveError> {
     }
 }
 
-/// Where a file that did not parse is kept when Save replaces it.
+/// Where a file that did not parse is kept when the app replaces it.
 pub fn invalid_backup_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".invalid.bak");
@@ -88,7 +89,7 @@ pub fn invalid_backup_path(path: &Path) -> PathBuf {
 /// Atomic save: write a temp file next to the target, fsync it, rename over the target.
 /// A reader (facetd reloads on change) sees the old file or the new one, never a partial one.
 /// If the file being replaced does not parse (a hand edit gone wrong), it is copied to
-/// `<name>.invalid.bak` first, so Save never destroys text the app could not read.
+/// `<name>.invalid.bak` first, so a write never destroys text the app could not read.
 pub fn save_atomic(path: &Path, cfg: &Config) -> Result<(), SaveError> {
     let text = render(cfg)?;
     let io = |e: std::io::Error| SaveError::Io(e.to_string());
@@ -248,6 +249,74 @@ mod tests {
         assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
         assert_eq!(load(&real), Loaded::Valid(cfg));
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// INVARIANT: the app never writes a config `Config::parse` would reject. Drive the autosave path (edit, wait,
+    /// write when due) through valid and invalid drafts and re-parse the file after every step.
+    #[test]
+    fn autosave_only_ever_writes_text_config_parse_accepts() {
+        use crate::edit::{AutoSave, EditModel, Gesture, QUIET};
+        use std::time::Instant;
+        let d = scratch("autosave");
+        let p = d.join("facet.toml");
+        fs::write(&p, SAMPLE).unwrap();
+        let mut m = EditModel::new(load(&p).config().cloned());
+        let mut a = AutoSave::new(&m.draft);
+        let home = m.draft.default_mode.clone();
+        let other = m.mode_names().into_iter().find(|n| *n != home).unwrap();
+        type Step = Box<dyn Fn(&mut EditModel)>;
+        let (h1, h2, o1, h3) = (home.clone(), home.clone(), other.clone(), home.clone());
+        let steps: Vec<(Step, bool)> = vec![
+            (Box::new(|m: &mut EditModel| m.draft.tuning.scroll_mm_per_detent = 6.5), true),
+            (Box::new(move |m: &mut EditModel| Gesture::Hold.set_keys(m.draft.modes.get_mut(&h1).unwrap(), "ctrl+shft")), false),
+            (Box::new(move |m: &mut EditModel| Gesture::Hold.set_keys(m.draft.modes.get_mut(&h2).unwrap(), "ctrl+shift+s")), true),
+            (Box::new(move |m: &mut EditModel| Gesture::Single.set_goto(m.draft.modes.get_mut(&o1).unwrap(), Some("nowhere"))), false),
+            (Box::new(|m: &mut EditModel| m.draft.tuning.pressure_gamma = 9.0), false),
+            (Box::new(move |m: &mut EditModel| { m.draft.modes.remove(&h3); }), false),
+            (Box::new(|m: &mut EditModel| m.draft.tuning.zoom_mm_per_detent = -1.0), false),
+        ];
+        let mut now = Instant::now();
+        for (i, (step, valid)) in steps.into_iter().enumerate() {
+            step(&mut m);
+            a.observe(&m.draft, now);
+            for _ in 0..3 {
+                now += QUIET;
+                if a.due(&m, now) {
+                    let r = save_atomic(&p, &m.draft);
+                    if r.is_ok() {
+                        m.set_on_disk(Some(m.draft.clone()));
+                    }
+                    a.wrote(r.map_err(|e| e.to_string()));
+                }
+                let text = fs::read_to_string(&p).unwrap();
+                let on_disk = Config::parse(&text).unwrap_or_else(|e| panic!("step {i}: the file does not parse: {e}"));
+                assert_eq!(Some(&on_disk), m.saved(), "step {i}");
+            }
+            assert_eq!(m.saved() == Some(&m.draft), valid, "step {i}: written iff valid");
+        }
+        assert_eq!(entries(&d), vec!["facet.toml"]);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Whatever `render` returns is text `Config::parse` reads back to the same config.
+    #[test]
+    fn render_output_always_reparses_to_the_same_config() {
+        let mut cfgs = vec![Config::default(), Config::parse(SAMPLE).unwrap()];
+        let mut c = Config::default();
+        c.tuning.scroll_mm_per_detent = f64::INFINITY;
+        cfgs.push(c);
+        let mut c = Config::default();
+        let home = c.default_mode.clone();
+        c.modes.get_mut(&home).unwrap().top_single = Some(facet_core::Trigger { keys: Some("ctrl+\"\\".into()), run: Some("echo \"hi\"\n".into()), ..Default::default() });
+        cfgs.push(c);
+        let mut c = Config::default();
+        c.modes.get_mut(&home).unwrap().label = Some("Ünïcode \u{1F58A} 'q' \"dq\"".into());
+        cfgs.push(c);
+        for cfg in cfgs {
+            if let Ok(text) = render(&cfg) {
+                assert_eq!(Config::parse(&text).expect("rendered text parses"), cfg);
+            }
+        }
     }
 
     #[cfg(unix)]

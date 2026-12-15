@@ -2,6 +2,7 @@
 //! No I/O and no UI here; `store` does the file work and `ui` only renders this.
 
 use facet_core::{Config, ConfigError, DragAction, Mode, Trigger, Tuning};
+use std::time::{Duration, Instant};
 
 pub const MAX_NAME_LEN: usize = 32;
 /// Bounds the app offers for `timeout_s`. facet-core accepts any u64; 0 would leave a mode at once.
@@ -102,7 +103,7 @@ impl Gesture {
     pub fn set_goto(self, m: &mut Mode, target: Option<&str>) {
         self.edit(m, |t| t.goto = target.map(str::to_string));
     }
-    /// The text is stored as typed, so a half-typed chord lives in the draft and blocks Save until it is a chord.
+    /// The text is stored as typed, so a half-typed chord lives in the draft and is not written until it is a chord.
     pub fn set_keys(self, m: &mut Mode, chord: &str) {
         self.edit(m, |t| t.keys = Some(chord.to_string()));
     }
@@ -258,19 +259,33 @@ pub struct EditModel {
     pub draft: Config,
     /// What is on disk, when the file exists and is valid. None: no file yet, or a file that does not parse.
     saved: Option<Config>,
+    /// The draft as the app started: what "Undo changes" goes back to.
+    start: Config,
 }
 
 impl EditModel {
     /// `on_disk`: the parsed file, or None when it is missing or invalid (the draft then starts from the defaults).
     pub fn new(on_disk: Option<Config>) -> EditModel {
-        EditModel { draft: on_disk.clone().unwrap_or_default(), saved: on_disk }
+        let draft = on_disk.clone().unwrap_or_default();
+        EditModel { start: draft.clone(), draft, saved: on_disk }
     }
 
     pub fn saved(&self) -> Option<&Config> {
         self.saved.as_ref()
     }
 
-    /// True when Save would change the file (including "there is no valid file yet").
+    /// True when "Undo changes" would change the draft or the file. A missing or invalid file the app has not
+    /// written yet counts as unchanged.
+    pub fn can_undo(&self) -> bool {
+        self.draft != self.start || self.saved.as_ref().is_some_and(|s| *s != self.start)
+    }
+
+    /// Back to the config the app started with. The caller writes it.
+    pub fn undo(&mut self) {
+        self.draft = self.start.clone();
+    }
+
+    /// True when writing would change the file (including "there is no valid file yet").
     pub fn is_dirty(&self) -> bool {
         self.saved.as_ref() != Some(&self.draft)
     }
@@ -280,16 +295,19 @@ impl EditModel {
         Config::parse(&self.draft.to_toml()).map(|_| ())
     }
 
+    /// Tests only: the app decides writes with `should_write`.
+    #[cfg(test)]
     pub fn can_save(&self) -> bool {
         self.is_dirty() && self.validation().is_ok()
     }
 
     /// Throw the draft away: back to the file on disk, or to the defaults when there is no valid file.
+    /// Used to follow the file when someone else changes it.
     pub fn revert(&mut self) {
         self.draft = self.saved.clone().unwrap_or_default();
     }
 
-    /// True when Revert would change the draft.
+    /// True when the draft holds edits the file does not (so `revert` would drop them).
     pub fn can_revert(&self) -> bool {
         self.draft != self.saved.clone().unwrap_or_default()
     }
@@ -401,6 +419,103 @@ impl EditModel {
             self.draft.default_mode = name.to_string();
         }
         ok
+    }
+}
+
+// ---------- applying changes ----------
+
+/// How long the draft must stay unchanged before it is written, so a half-typed chord or a slider being dragged is
+/// not written on every frame.
+pub const QUIET: Duration = Duration::from_millis(600);
+
+/// Write the draft now? `since_edit`: time since the user last changed it (None: not changed since the app started
+/// or since the draft followed the file). `failed`: the last write for this edit failed; it is tried again only
+/// after another edit.
+pub fn should_write(dirty: bool, valid: bool, since_edit: Option<Duration>, failed: bool) -> bool {
+    dirty && valid && !failed && since_edit.is_some_and(|d| d >= QUIET)
+}
+
+/// What the status line says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveState {
+    /// The file holds the draft.
+    Saved,
+    /// A change waits for the quiet period, then is written.
+    Saving,
+    /// Nothing will be written until something changes. `error`: the draft is invalid or the write failed (as
+    /// opposed to "nothing changed yet").
+    NotSaved { reason: String, error: bool },
+}
+
+/// Tracks when the draft last changed and how the last write went. The draft is edited in place by the UI, so an
+/// edit is noticed by comparing it with the copy seen last frame.
+#[derive(Debug, Clone)]
+pub struct AutoSave {
+    seen: Config,
+    edited_at: Option<Instant>,
+    failed: Option<String>,
+}
+
+impl AutoSave {
+    pub fn new(draft: &Config) -> AutoSave {
+        AutoSave { seen: draft.clone(), edited_at: None, failed: None }
+    }
+
+    /// Call once a frame. A draft unlike the last one seen is a new edit: the quiet period restarts and a failed
+    /// write may be tried again. Returns true on a new edit.
+    pub fn observe(&mut self, draft: &Config, now: Instant) -> bool {
+        if *draft == self.seen {
+            return false;
+        }
+        self.seen = draft.clone();
+        self.edited_at = Some(now);
+        self.failed = None;
+        true
+    }
+
+    /// The draft was replaced by the app itself (following the file on disk, or Undo): not an edit to write.
+    pub fn sync(&mut self, draft: &Config) {
+        self.seen = draft.clone();
+        self.edited_at = None;
+        self.failed = None;
+    }
+
+    pub fn due(&self, model: &EditModel, now: Instant) -> bool {
+        should_write(model.is_dirty(), model.validation().is_ok(), self.edited_at.map(|t| now.saturating_duration_since(t)), self.failed.is_some())
+    }
+
+    /// How long until a pending write is due, for scheduling the next frame. None: nothing is waiting.
+    pub fn wait(&self, model: &EditModel, now: Instant) -> Option<Duration> {
+        let t = self.edited_at?;
+        (model.is_dirty() && self.failed.is_none() && model.validation().is_ok()).then(|| QUIET.saturating_sub(now.saturating_duration_since(t)))
+    }
+
+    /// The outcome of a write. Err holds the reason, worded to follow "Not saved: ".
+    pub fn wrote(&mut self, result: Result<(), String>) {
+        self.failed = result.err();
+    }
+
+    /// `load_problem`: why the file on disk did not load, on one line (None: it loaded or is missing).
+    pub fn state(&self, model: &EditModel, load_problem: Option<&str>) -> SaveState {
+        let not_saved = |reason: String, error| SaveState::NotSaved { reason, error };
+        if let Some(e) = &self.failed {
+            return not_saved(e.clone(), true);
+        }
+        if let Err(e) = model.validation() {
+            return not_saved(e.to_string(), true);
+        }
+        if !model.is_dirty() {
+            return SaveState::Saved;
+        }
+        if self.edited_at.is_some() {
+            return SaveState::Saving;
+        }
+        let reason = match (model.saved(), load_problem) {
+            (None, Some(p)) => format!("facet.toml is not valid ({p}). Showing the defaults. The first change replaces it and keeps a copy as facet.toml.invalid.bak."),
+            (None, None) => "there is no config file yet. The first change creates it.".to_string(),
+            (Some(_), _) => "the file on disk differs. The next change writes over it.".to_string(),
+        };
+        not_saved(reason, false)
     }
 }
 
@@ -697,6 +812,148 @@ mod tests {
         let name = m.add_mode();
         Gesture::Single.set_goto(m.draft.modes.get_mut(&name).unwrap(), Some(&name));
         assert_eq!(m.delete_mode(&name), Ok(()));
+    }
+
+    #[test]
+    fn should_write_waits_for_quiet_and_never_writes_an_invalid_or_failed_draft() {
+        let ms = Duration::from_millis;
+        assert!(should_write(true, true, Some(QUIET), false), "a valid edit is written after the quiet period");
+        assert!(should_write(true, true, Some(ms(5000)), false));
+        assert!(!should_write(true, true, Some(ms(599)), false), "not while the user may still be typing");
+        assert!(!should_write(true, false, Some(ms(60_000)), false), "an invalid draft is never written");
+        assert!(!should_write(true, true, Some(ms(60_000)), true), "a failed write is not retried by itself");
+        assert!(!should_write(false, true, Some(ms(60_000)), false), "nothing to write");
+        assert!(!should_write(true, true, None, false), "no edit yet: opening the app writes nothing");
+    }
+
+    #[test]
+    fn autosave_writes_a_valid_edit_once_the_draft_is_still() {
+        let mut m = sample();
+        let t0 = Instant::now();
+        let mut a = AutoSave::new(&m.draft);
+        assert!(!a.observe(&m.draft, t0));
+        assert_eq!(a.state(&m, None), SaveState::Saved);
+        m.draft.tuning.scroll_mm_per_detent = 6.0;
+        assert!(a.observe(&m.draft, t0));
+        assert_eq!(a.state(&m, None), SaveState::Saving);
+        assert!(!a.due(&m, t0 + Duration::from_millis(300)));
+        assert_eq!(a.wait(&m, t0 + Duration::from_millis(200)), Some(Duration::from_millis(400)));
+        // another change restarts the quiet period
+        m.draft.tuning.scroll_mm_per_detent = 6.1;
+        let t1 = t0 + Duration::from_millis(500);
+        assert!(a.observe(&m.draft, t1));
+        assert!(!a.due(&m, t0 + QUIET));
+        assert!(a.due(&m, t1 + QUIET));
+        // written: the file now holds the draft
+        a.wrote(Ok(()));
+        m.set_on_disk(Some(m.draft.clone()));
+        assert!(!a.due(&m, t1 + QUIET * 10));
+        assert_eq!(a.state(&m, None), SaveState::Saved);
+        assert_eq!(a.wait(&m, t1 + QUIET), None);
+    }
+
+    #[test]
+    fn autosave_never_writes_an_invalid_draft_and_says_why() {
+        let mut m = sample();
+        let (home, _) = names(&m);
+        let t0 = Instant::now();
+        let mut a = AutoSave::new(&m.draft);
+        Gesture::Hold.set_keys(m.draft.modes.get_mut(&home).unwrap(), "ctrl+shft");
+        a.observe(&m.draft, t0);
+        assert!(!a.due(&m, t0 + Duration::from_secs(3600)));
+        assert_eq!(a.wait(&m, t0), None);
+        match a.state(&m, None) {
+            SaveState::NotSaved { reason, error: true } => assert!(reason.contains("shft"), "{reason}"),
+            other => panic!("expected NotSaved, got {other:?}"),
+        }
+        // finishing the chord is an edit like any other
+        let t1 = t0 + Duration::from_secs(1);
+        Gesture::Hold.set_keys(m.draft.modes.get_mut(&home).unwrap(), "ctrl+shift");
+        a.observe(&m.draft, t1);
+        assert!(a.due(&m, t1 + QUIET));
+    }
+
+    #[test]
+    fn a_failed_write_is_reported_and_retried_only_after_another_edit() {
+        let mut m = sample();
+        let t0 = Instant::now();
+        let mut a = AutoSave::new(&m.draft);
+        m.draft.tuning.natural_scroll = !m.draft.tuning.natural_scroll;
+        a.observe(&m.draft, t0);
+        assert!(a.due(&m, t0 + QUIET));
+        a.wrote(Err("permission denied".into()));
+        assert_eq!(a.state(&m, None), SaveState::NotSaved { reason: "permission denied".into(), error: true });
+        assert!(!a.due(&m, t0 + QUIET * 100), "no retry loop");
+        assert!(!a.observe(&m.draft, t0 + QUIET * 2), "an unchanged draft is not an edit");
+        assert!(!a.due(&m, t0 + QUIET * 100));
+        m.draft.tuning.scroll_mm_per_detent = 7.0;
+        let t1 = t0 + Duration::from_secs(5);
+        a.observe(&m.draft, t1);
+        assert_eq!(a.state(&m, None), SaveState::Saving);
+        assert!(a.due(&m, t1 + QUIET));
+    }
+
+    #[test]
+    fn opening_the_app_on_a_missing_or_invalid_file_writes_nothing_until_a_change() {
+        let m = EditModel::new(None);
+        let mut a = AutoSave::new(&m.draft);
+        let t0 = Instant::now();
+        a.observe(&m.draft, t0);
+        assert!(m.is_dirty(), "there is no valid file");
+        assert!(!a.due(&m, t0 + Duration::from_secs(3600)));
+        match a.state(&m, None) {
+            SaveState::NotSaved { reason, error: false } => assert!(reason.contains("first change creates it"), "{reason}"),
+            other => panic!("{other:?}"),
+        }
+        match a.state(&m, Some("line 4: unknown field")) {
+            SaveState::NotSaved { reason, error: false } => assert!(reason.contains("line 4") && reason.contains("facet.toml.invalid.bak"), "{reason}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn following_the_file_is_not_an_edit() {
+        let mut m = sample();
+        let mut a = AutoSave::new(&m.draft);
+        let t0 = Instant::now();
+        let mut theirs = m.draft.clone();
+        theirs.tuning.zoom_mm_per_detent = 12.0;
+        // the order `ui::App::poll` uses: judge our edits against the old file, then take the new one
+        assert!(!m.can_revert(), "no edits of ours: follow the file");
+        m.set_on_disk(Some(theirs.clone()));
+        m.revert();
+        assert_eq!(m.draft, theirs);
+        a.sync(&m.draft);
+        assert!(!a.observe(&m.draft, t0));
+        assert!(!a.due(&m, t0 + QUIET * 10));
+        assert_eq!(a.state(&m, None), SaveState::Saved);
+    }
+
+    #[test]
+    fn undo_goes_back_to_the_config_the_app_started_with() {
+        let mut m = sample();
+        let start = m.draft.clone();
+        assert!(!m.can_undo());
+        m.draft.tuning.drag_threshold_mm = 4.0;
+        assert!(m.can_undo());
+        m.set_on_disk(Some(m.draft.clone()));
+        m.draft.tuning.drag_threshold_mm = 5.0;
+        m.set_on_disk(Some(m.draft.clone()));
+        m.undo();
+        assert_eq!(m.draft, start);
+        assert!(m.can_undo(), "the file still holds the change until Undo writes");
+        m.set_on_disk(Some(m.draft.clone()));
+        assert!(!m.can_undo());
+        // a missing file: nothing to undo until the app writes one, and Undo then writes the defaults
+        let mut fresh = EditModel::new(None);
+        assert!(!fresh.can_undo());
+        fresh.draft.tuning.natural_scroll = false;
+        fresh.set_on_disk(Some(fresh.draft.clone()));
+        assert!(fresh.can_undo());
+        fresh.undo();
+        fresh.set_on_disk(Some(fresh.draft.clone()));
+        assert_eq!(fresh.draft, Config::default());
+        assert!(!fresh.can_undo());
     }
 
     #[test]
