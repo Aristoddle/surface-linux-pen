@@ -360,6 +360,7 @@ fn main() {
     let mut clone: Option<VirtualDevice> = None;
     let mut pointer: Option<VirtualDevice> = None;
     let mut wheel = Wheel { acc_v: 0, acc_h: 0 };
+    let mut ctrl_down = false;
     let mut status = Status {
         version: facet_core::status::STATUS_VERSION,
         facetd_version: env!("CARGO_PKG_VERSION").into(),
@@ -407,6 +408,7 @@ fn main() {
                             None
                         }
                     };
+                    ctrl_down = false; // a new pointer device starts with nothing held
                     pointer = match build_pointer(&abs) {
                         Ok(p) => Some(p),
                         Err(e) => {
@@ -423,6 +425,13 @@ fn main() {
             }
             Ok(Msg::StylusDetached) => {
                 log("stylus detached");
+                if ctrl_down {
+                    // never leave Ctrl held if the pen vanishes mid-zoom
+                    if let Some(p) = pointer.as_mut() {
+                        let _ = p.emit(&[InputEvent::new(EventType::KEY.0, KeyCode::KEY_LEFTCTRL.0, 0)]);
+                    }
+                    ctrl_down = false;
+                }
                 clone = None;
                 status.stylus = DeviceStatus::default();
                 dirty = true;
@@ -491,15 +500,24 @@ fn main() {
                     status.wheel_steps += 1;
                     if let Some(p) = pointer.as_mut() {
                         let key = EventType::KEY.0;
-                        if ctrl {
-                            let _ = p.emit(&[InputEvent::new(key, KeyCode::KEY_LEFTCTRL.0, 1)]);
+                        // Ctrl is held for the WHOLE zoom drag and released at DragEnd. Pressing and releasing it
+                        // around each wheel step lost the modifier on most steps (measured 2026-12-14 in the
+                        // playground: 13 of 84 sampled zoom steps arrived with Ctrl, the rest panned).
+                        if ctrl != ctrl_down {
+                            let _ = p.emit(&[InputEvent::new(key, KeyCode::KEY_LEFTCTRL.0, ctrl as i32)]);
+                            ctrl_down = ctrl;
                         }
                         let _ = p.emit(&wheel.events(v, h));
-                        if ctrl {
-                            let _ = p.emit(&[InputEvent::new(key, KeyCode::KEY_LEFTCTRL.0, 0)]);
-                        }
                     } else {
                         log(format!("would wheel v={v} h={h} ctrl={ctrl}"));
+                    }
+                }
+                Out::DragEnd => {
+                    if ctrl_down {
+                        if let Some(p) = pointer.as_mut() {
+                            let _ = p.emit(&[InputEvent::new(EventType::KEY.0, KeyCode::KEY_LEFTCTRL.0, 0)]);
+                        }
+                        ctrl_down = false;
                     }
                 }
                 Out::PointerTo { x, y } => {

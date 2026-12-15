@@ -387,7 +387,9 @@ fn nav_tip_drag_pans_and_the_desktop_never_sees_the_contact() {
     let (v, _, ctrl) = wheel_sum(&mv);
     assert!(!ctrl && v > 560 && v <= 600, "20 mm down = 5 detents, content follows the pen; got {v}");
     all.extend(mv);
-    all.extend(frame(&mut e, &[(EV_KEY, BTN_TOUCH, 0), (EV_ABS, ABS_PRESSURE, 0)], 50));
+    let lift = frame(&mut e, &[(EV_KEY, BTN_TOUCH, 0), (EV_ABS, ABS_PRESSURE, 0)], 50);
+    assert!(lift.contains(&Out::DragEnd), "the drag's end is announced so a held Ctrl can be released");
+    all.extend(lift);
     assert!(stylus_keys(&all).iter().all(|(c, _)| *c != BTN_TOUCH), "no click, no ink");
 }
 

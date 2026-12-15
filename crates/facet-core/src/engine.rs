@@ -79,6 +79,8 @@ pub enum Out {
     /// Desktops deliver wheel events to the surface under the POINTER, not under the pen: without this, a pen
     /// scroll lands wherever the mouse cursor was parked (Joe 2026-12-14: it switched browser tabs).
     PointerTo { x: i32, y: i32 },
+    /// A scroll/zoom drag that produced wheel steps has ended (the contact lifted): release anything held for it.
+    DragEnd,
     ModeChanged { from: String, to: String, label: String, reason: &'static str },
 }
 
@@ -420,6 +422,9 @@ impl Engine {
                 return out;
             }
             // Tip lifted. A drag that never passed the threshold was a side+tap: replay it as one.
+            if d.active {
+                out.push(Out::DragEnd);
+            }
             if d.eraser {
                 return out; // an eraser gesture never reaches the desktop, moved or not
             }

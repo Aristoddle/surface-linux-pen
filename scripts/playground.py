@@ -455,7 +455,7 @@ def build(app):
 
     def on_scroll(ctrl, dx, dy):
         S.scrolls += 1
-        if S.scrolls % 10 == 1:
+        if True:
             log("gtk_scroll", dx=round(dx, 2), dy=round(dy, 2), ctrl=bool(ctrl.get_current_event_state() & Gdk.ModifierType.CONTROL_MASK), mode=S.live.get("mode"))
         if ctrl.get_current_event_state() & Gdk.ModifierType.CONTROL_MASK:
             f = math.exp(-dy * 0.18)
