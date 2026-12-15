@@ -4,11 +4,11 @@ Used by the unit tests and for running the app without pen hardware.
 
 | File | What it is |
 |---|---|
-| `status-healthy.json` | facetd alive, in Zoom mode, both devices grabbed. `written_ms` = 1797280000000. |
+| `status-healthy.json` | facetd alive, in Nav mode, both devices grabbed. `written_ms` = 1797280000000. |
 | `status-stale.json` | Last written 10 minutes before the test clock: the service counts as not running. |
 | `status-config-error.json` | facetd alive, last reload failed (`config_error` set), top button asleep. |
-| `facet.toml` | A valid three-mode config (ink, zoom, precise). |
-| `sysroot/` | A small `/sys` + `/proc` tree shaped like joe-surface (values invented) for the System page. |
+| `facet-sample.toml` | The service's built-in default config (`DEFAULT_TOML` in facet-core), verbatim: Click and Nav. A test fails when it drifts. |
+| `sysroot/` | A small `/sys` + `/proc` tree shaped like a Surface Laptop (values invented) for the System page. |
 
 The status fixtures carry fixed timestamps, so pin the clock when showing them:
 
@@ -34,6 +34,6 @@ Development switches (none are needed on the Surface):
 | `FACET_SCALE` | UI scale; default 1.5 on Linux (the Surface panel runs at GNOME scale 1.0), 1.0 elsewhere |
 | `FACET_WINDOW` | window size in UI points, `WxH`; `1504x1003` is the Surface panel at scale 1.5 |
 | `FACET_SCROLL` | with `FACET_SHOT`: start the page scrolled down by this many px |
-| `FACET_SHOT_EDIT` | with `FACET_SHOT`: apply a sample tuning edit to the draft, to capture the unsaved state |
+| `FACET_SHOT_EDIT` | with `FACET_SHOT`: apply a sample edit to the draft, to capture the unsaved state. `bindings`: a gesture with a command and a mistyped chord on the selected mode; anything else: a tuning edit |
 | `FACET_SHOT_SAVE` | with `FACET_SHOT_EDIT`: also press Save, to exercise the write path end to end |
 | `FACET_SHOT` | write a PNG of the window to this path after a few frames, then quit (window opens without taking focus) |

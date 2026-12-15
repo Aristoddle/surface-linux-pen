@@ -1,26 +1,33 @@
 version = 1
-default_mode = "ink"
+default_mode = "click"
 
 [tuning]
 scroll_mm_per_detent = 4.0
 zoom_mm_per_detent = 8.0
 drag_threshold_mm = 1.5
 natural_scroll = true
+pressure_floor = 0.16              # lightest contact this pen reports (fraction of the range) -> 0
+pressure_ceiling = 0.80            # a firm press -> full pressure
+pressure_gamma = 1.0               # <1 softer tip, >1 firmer
 
-[modes.ink]
-label = "Ink"
-side_drag = "scroll"
-top_double = { goto = "zoom" }
-top_single = { goto = "precise" }
+# Two modes. Double-click the SIDE button (pen hovering) to switch; no pen flip needed.
+# Top (eraser) button: double-click opens the pen panel, hold takes a screenshot (GNOME's screenshot UI).
+# Every gesture (side_double, top_single, top_double, top_hold) can be bound to any mix of:
+#   goto = "mode"   keys = "ctrl+shift+s"   run = "any command"   open = "panel"
+# top_single is free.
 
-[modes.zoom]
-label = "Zoom"
-side_drag = "zoom"
-top_double = { goto = "ink" }
-timeout_s = 30
+[modes.click]
+label = "Click"
+side_drag = "passthrough"          # side button = right click under the pen
+side_double = { goto = "nav" }
+top_double = { open = "panel" }
+top_hold = { keys = "Print" }
 
-[modes.precise]
-label = "Precise"
-side_drag = "passthrough"
-top_single = { goto = "ink" }
-timeout_s = 120
+[modes.nav]
+label = "Nav"
+tip_drag = "scroll"                # the tip pans the page and never clicks
+side_drag = "zoom"                 # hold side: swipe up = zoom in, down = zoom out (press it mid-drag too)
+eraser_drag = "zoom"               # the eraser end zooms too: up/right = in, down/left = out
+side_double = { goto = "click" }
+top_double = { open = "panel" }
+top_hold = { keys = "Print" }

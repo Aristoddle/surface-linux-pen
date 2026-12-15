@@ -1,4 +1,4 @@
-//! Koma's Midnight Ink, from `lanzone-reader/design/tokens.v1.json` (themes.midnightInk, desktop scales).
+//! The Midnight Ink palette (dark canvas, one sky-blue accent), desktop scales.
 //! Accent means focus, selection and progress only; surfaces stay matte.
 
 use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle};
@@ -123,13 +123,24 @@ mod tests {
     fn no_banned_hex_anywhere_in_the_app_sources() {
         // The four banned terracotta values, split so this file does not contain them either.
         let banned = [["8F", "3B", "26"], ["73", "30", "1F"], ["BF", "45", "20"], ["F0", "8A", "59"]];
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        for entry in std::fs::read_dir(src).unwrap() {
-            let text = std::fs::read_to_string(entry.unwrap().path()).unwrap().to_uppercase().replace("0X", "").replace([',', ' ', '_'], "");
-            for b in &banned {
-                assert!(!text.contains(&b.concat()), "banned colour {}", b.concat());
+        // Every source file, including the ones in sub-directories (src/ui/).
+        let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let mut files = 0;
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                files += 1;
+                let text = std::fs::read_to_string(&path).unwrap().to_uppercase().replace("0X", "").replace([',', ' ', '_'], "");
+                for b in &banned {
+                    assert!(!text.contains(&b.concat()), "banned colour {} in {}", b.concat(), path.display());
+                }
             }
         }
+        assert!(files >= 9, "the walk found the sources ({files} files)");
         let palette = [CANVAS, SURFACE, ELEVATED, SEPARATOR, ACCENT, FRESH, WARNING, DANGER, TEXT, TEXT_2, TRACK];
         for c in palette {
             let hex = format!("{:02X}{:02X}{:02X}", c.r(), c.g(), c.b());

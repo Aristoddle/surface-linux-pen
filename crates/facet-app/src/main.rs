@@ -18,7 +18,7 @@ fn main() -> eframe::Result<()> {
     let [w, h] = paths::window_size(paths::os_env).unwrap_or([1100.0, 800.0]);
     let viewport = egui::ViewportBuilder::default()
         .with_title("Facet")
-        .with_app_id("dev.lanzone.facet")
+        .with_app_id("dev.facet.App")
         .with_inner_size([w * scale, h * scale])
         .with_min_inner_size([760.0 * scale, 560.0 * scale])
         // A screenshot run must not take focus from whatever the user is doing.

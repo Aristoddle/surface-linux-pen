@@ -1,7 +1,7 @@
 //! The edit model: a draft `Config`, the copy on disk, and every operation the mode editor offers.
 //! No I/O and no UI here; `store` does the file work and `ui` only renders this.
 
-use facet_core::{Config, ConfigError, Mode, Trigger};
+use facet_core::{Config, ConfigError, DragAction, Mode, Trigger, Tuning};
 
 pub const MAX_NAME_LEN: usize = 32;
 /// Bounds the app offers for `timeout_s`. facet-core accepts any u64; 0 would leave a mode at once.
@@ -9,19 +9,24 @@ pub const TIMEOUT_MIN_S: u64 = 1;
 pub const TIMEOUT_MAX_S: u64 = 3600;
 pub const TIMEOUT_DEFAULT_S: u64 = 30;
 
+/// The four gestures a mode can bind. Each holds a `Trigger`: any mix of goto, keys, run and open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gesture {
+    SideDouble,
     Single,
     Double,
     Hold,
 }
 
-pub const GESTURES: [Gesture; 3] = [Gesture::Single, Gesture::Double, Gesture::Hold];
+pub const GESTURES: [Gesture; 4] = [Gesture::SideDouble, Gesture::Single, Gesture::Double, Gesture::Hold];
+/// The three the pen's top button reports (they need its Bluetooth link).
+pub const TOP_GESTURES: [Gesture; 3] = [Gesture::Single, Gesture::Double, Gesture::Hold];
 
 impl Gesture {
     /// The key in `facet.toml`.
     pub fn key(self) -> &'static str {
         match self {
+            Gesture::SideDouble => "side_double",
             Gesture::Single => "top_single",
             Gesture::Double => "top_double",
             Gesture::Hold => "top_hold",
@@ -29,6 +34,7 @@ impl Gesture {
     }
     pub fn title(self) -> &'static str {
         match self {
+            Gesture::SideDouble => "Double-click while hovering",
             Gesture::Single => "Single click",
             Gesture::Double => "Double click",
             Gesture::Hold => "Hold",
@@ -36,6 +42,7 @@ impl Gesture {
     }
     fn slot(self, m: &Mode) -> &Option<Trigger> {
         match self {
+            Gesture::SideDouble => &m.side_double,
             Gesture::Single => &m.top_single,
             Gesture::Double => &m.top_double,
             Gesture::Hold => &m.top_hold,
@@ -43,19 +50,137 @@ impl Gesture {
     }
     fn slot_mut(self, m: &mut Mode) -> &mut Option<Trigger> {
         match self {
+            Gesture::SideDouble => &mut m.side_double,
             Gesture::Single => &mut m.top_single,
             Gesture::Double => &mut m.top_double,
             Gesture::Hold => &mut m.top_hold,
         }
     }
+    pub fn trigger(self, m: &Mode) -> Option<&Trigger> {
+        self.slot(m).as_ref()
+    }
     /// The mode this gesture switches to, if any.
     pub fn goto(self, m: &Mode) -> Option<&str> {
-        self.slot(m).as_ref().and_then(|t| t.goto.as_deref())
+        self.trigger(m).and_then(|t| t.goto.as_deref())
     }
-    /// `None` removes the key from the file.
+    pub fn keys(self, m: &Mode) -> Option<&str> {
+        self.trigger(m).and_then(|t| t.keys.as_deref())
+    }
+    pub fn run(self, m: &Mode) -> Option<&str> {
+        self.trigger(m).and_then(|t| t.run.as_deref())
+    }
+    pub fn open(self, m: &Mode) -> Option<&str> {
+        self.trigger(m).and_then(|t| t.open.as_deref())
+    }
+    /// Change one gesture's trigger. A field left blank is removed, and a trigger with nothing in it removes the
+    /// key from the file, so "bound to nothing" has exactly one spelling.
+    fn edit(self, m: &mut Mode, change: impl FnOnce(&mut Trigger)) {
+        let slot = self.slot_mut(m);
+        let mut t = slot.take().unwrap_or_default();
+        change(&mut t);
+        for field in [&mut t.goto, &mut t.keys, &mut t.open, &mut t.run] {
+            if field.as_deref().is_some_and(|s| s.trim().is_empty()) {
+                *field = None;
+            }
+        }
+        *slot = (t != Trigger::default()).then_some(t);
+    }
+    /// `None` removes the action; the gesture's other actions stay.
     pub fn set_goto(self, m: &mut Mode, target: Option<&str>) {
-        *self.slot_mut(m) = target.map(|t| Trigger { goto: Some(t.to_string()) });
+        self.edit(m, |t| t.goto = target.map(str::to_string));
     }
+    /// The text is stored as typed, so a half-typed chord lives in the draft and blocks Save until it is a chord.
+    pub fn set_keys(self, m: &mut Mode, chord: &str) {
+        self.edit(m, |t| t.keys = Some(chord.to_string()));
+    }
+    pub fn set_run(self, m: &mut Mode, command: &str) {
+        self.edit(m, |t| t.run = Some(command.to_string()));
+    }
+    pub fn set_open(self, m: &mut Mode, window: Option<&str>) {
+        self.edit(m, |t| t.open = window.map(str::to_string));
+    }
+}
+
+/// Chords offered as one-tap presets. Every one must parse (tested).
+pub const KEY_PRESETS: [&str; 6] = ["Print", "ctrl+z", "ctrl+shift+z", "ctrl+shift+s", "ctrl+c", "ctrl+v"];
+
+/// Windows `open` can name: (value in the file, name shown). facet-session knows only the pen panel today.
+pub const OPEN_TARGETS: [(&str, &str); 1] = [("panel", "Pen panel")];
+
+/// Why a chord cannot be saved, in the words of `facet_core::keys::parse_chord`. None: it is a chord.
+pub fn keys_problem(chord: &str) -> Option<String> {
+    let part = facet_core::keys::parse_chord(chord).err()?;
+    Some(if part == chord && chord.contains('+') {
+        "A chord is at most 6 keys joined with +.".to_string()
+    } else if part.is_empty() {
+        "A key is missing next to a +.".to_string()
+    } else {
+        format!("\u{201C}{part}\u{201D} is not a key. Examples: ctrl+shift+s, Print, super+F5.")
+    })
+}
+
+/// What a gesture does, in one line, for lists and summaries. `label` turns a mode name into its label.
+pub fn describe(t: Option<&Trigger>, label: impl Fn(&str) -> String) -> String {
+    let Some(t) = t else { return "Nothing".to_string() };
+    let mut parts = vec![];
+    if let Some(k) = &t.keys {
+        parts.push(format!("presses {k}"));
+    }
+    if let Some(r) = &t.run {
+        parts.push(format!("runs {r}"));
+    }
+    if let Some(o) = &t.open {
+        let name = OPEN_TARGETS.iter().find(|(v, _)| v == o).map(|(_, n)| n.to_lowercase()).unwrap_or_else(|| o.clone());
+        parts.push(format!("opens the {name}"));
+    }
+    if let Some(g) = &t.goto {
+        parts.push(format!("switches to {}", label(g)));
+    }
+    if parts.is_empty() {
+        return "Nothing".to_string();
+    }
+    let s = parts.join(", ");
+    format!("{}{}", s[..1].to_uppercase(), &s[1..])
+}
+
+/// A mode whose tip does not click: the engine then swallows side taps too (a full switch, like a hand tool).
+pub fn never_clicks(m: &Mode) -> bool {
+    m.tip_drag != DragAction::Passthrough
+}
+
+/// The app keeps floor and ceiling this far apart. facet-core wants 0.05; a little more keeps a pair such as
+/// 0.30 / 0.35, which is just under 0.05 in floating point, from being offered.
+pub const PRESSURE_MIN_SPAN: f64 = 0.06;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PressureEnd {
+    Floor,
+    Ceiling,
+}
+
+/// After the user moved one end of the pressure range: keep both inside 0..1 and `PRESSURE_MIN_SPAN` apart by
+/// stopping the end that moved (the other one stays where the user left it).
+pub fn settle_pressure(t: &mut Tuning, moved: PressureEnd) {
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    match moved {
+        PressureEnd::Floor => t.pressure_floor = r2(t.pressure_floor.clamp(0.0, t.pressure_ceiling - PRESSURE_MIN_SPAN)),
+        PressureEnd::Ceiling => t.pressure_ceiling = r2(t.pressure_ceiling.clamp(t.pressure_floor + PRESSURE_MIN_SPAN, 1.0)),
+    }
+}
+
+/// The tip-feel curve for the preview: `points` samples of (raw pressure, pressure apps receive), both 0..=1,
+/// computed by the same `Tuning::map_pressure` the service runs.
+pub fn pressure_curve(t: &Tuning, points: usize) -> Vec<[f32; 2]> {
+    const MAX: i32 = 4096;
+    let n = points.max(2);
+    (0..n)
+        .map(|i| {
+            let raw = (i as f64 / (n - 1) as f64 * MAX as f64).round() as i32;
+            // map_pressure never reports less than 1 while touching; the picture calls that 0.
+            let out = t.map_pressure(raw, MAX);
+            [raw as f32 / MAX as f32, if out <= 1 { 0.0 } else { out as f32 / MAX as f32 }]
+        })
+        .collect()
 }
 
 /// One `goto` that points at a mode.
@@ -137,8 +262,9 @@ impl EditModel {
         self.saved.as_ref() != Some(&self.draft)
     }
 
+    /// The draft as the file would hold it, through the same `Config::parse` the service runs on reload.
     pub fn validation(&self) -> Result<(), ConfigError> {
-        self.draft.validate()
+        Config::parse(&self.draft.to_toml()).map(|_| ())
     }
 
     pub fn can_save(&self) -> bool {
@@ -244,7 +370,8 @@ impl EditModel {
         Ok(())
     }
 
-    /// The explicit fix for `DeleteBlocked::Referenced`: those gestures then do nothing. Returns how many were cleared.
+    /// The explicit fix for `DeleteBlocked::Referenced`: those gestures stop switching mode (their keys, run and
+    /// open actions stay). Returns how many were cleared.
     pub fn clear_references(&mut self, name: &str) -> usize {
         let refs = self.references_to(name);
         for r in &refs {
@@ -269,8 +396,22 @@ mod tests {
     use super::*;
     use facet_core::DragAction;
 
+    /// The sample fixture is the service's built-in default (asserted below), so mode names come from it.
     fn sample() -> EditModel {
         EditModel::new(Some(Config::parse(include_str!("../fixtures/facet-sample.toml")).expect("fixture parses")))
+    }
+
+    /// (default mode, the other mode) of the sample.
+    fn names(m: &EditModel) -> (String, String) {
+        let home = m.draft.default_mode.clone();
+        let other = m.mode_names().into_iter().find(|n| *n != home).expect("the sample has a second mode");
+        (home, other)
+    }
+
+    #[test]
+    fn the_sample_fixture_is_the_built_in_default_config() {
+        assert_eq!(sample().draft, Config::default(), "refresh fixtures/facet-sample.toml from facet_core DEFAULT_TOML");
+        assert_eq!(include_str!("../fixtures/facet-sample.toml").trim(), facet_core::config::DEFAULT_TOML.trim());
     }
 
     #[test]
@@ -290,12 +431,18 @@ mod tests {
     #[test]
     fn edits_make_it_dirty_and_revert_restores_the_file() {
         let mut m = sample();
+        let (_, other) = names(&m);
+        let before = m.draft.modes[&other].clone();
         m.draft.tuning.scroll_mm_per_detent = 6.0;
-        m.draft.modes.get_mut("zoom").unwrap().side_drag = DragAction::Scroll;
+        let mode = m.draft.modes.get_mut(&other).unwrap();
+        mode.side_drag = DragAction::Passthrough;
+        mode.tip_drag = DragAction::Zoom;
+        mode.eraser_drag = DragAction::Scroll;
         assert!(m.is_dirty() && m.can_revert());
+        assert!(m.validation().is_ok());
         m.revert();
         assert!(!m.is_dirty());
-        assert_eq!(m.draft.modes["zoom"].side_drag, DragAction::Zoom);
+        assert_eq!(m.draft.modes[&other], before);
         // editing back by hand is also clean
         m.draft.tuning.zoom_mm_per_detent = 9.0;
         m.draft.tuning.zoom_mm_per_detent = 8.0;
@@ -305,14 +452,150 @@ mod tests {
     #[test]
     fn invalid_drafts_cannot_be_saved() {
         let mut m = sample();
+        let (home, other) = names(&m);
         m.draft.tuning.scroll_mm_per_detent = 0.0;
         assert!(matches!(m.validation(), Err(ConfigError::BadTuning(_))));
         assert!(m.is_dirty() && !m.can_save());
         m.revert();
         // a goto to a mode that is not there (only reachable by hand-editing the draft) also blocks save
-        Gesture::Single.set_goto(m.draft.modes.get_mut("zoom").unwrap(), Some("nowhere"));
+        Gesture::Single.set_goto(m.draft.modes.get_mut(&other).unwrap(), Some("nowhere"));
         assert!(matches!(m.validation(), Err(ConfigError::UnknownGoto { .. })));
         assert!(!m.can_save());
+        m.revert();
+        // a half-typed chord lives in the draft and blocks save; the error names the mode, the gesture and the part
+        Gesture::Hold.set_keys(m.draft.modes.get_mut(&home).unwrap(), "ctrl+shft+s");
+        match m.validation() {
+            Err(ConfigError::BadKeys { mode, gesture, part }) => {
+                assert_eq!((mode, gesture, part.as_str()), (home.clone(), Gesture::Hold.key(), "shft"));
+            }
+            other => panic!("expected BadKeys, got {other:?}"),
+        }
+        assert!(!m.can_save());
+        Gesture::Hold.set_keys(m.draft.modes.get_mut(&home).unwrap(), "ctrl+shift+s");
+        assert!(m.can_save());
+        // pressure bounds facet-core refuses
+        m.draft.tuning.pressure_ceiling = m.draft.tuning.pressure_floor + 0.01;
+        assert!(matches!(m.validation(), Err(ConfigError::BadTuning(_))));
+        m.revert();
+        m.draft.tuning.pressure_gamma = 9.0;
+        assert!(matches!(m.validation(), Err(ConfigError::BadTuning(_))));
+    }
+
+    #[test]
+    fn a_trigger_holds_any_mix_of_actions_and_blank_ones_leave_the_file() {
+        let mut m = sample();
+        let (home, other) = names(&m);
+        let mode = m.draft.modes.get_mut(&home).unwrap();
+        let g = Gesture::Single;
+        assert_eq!(g.trigger(mode), None, "top_single is free in the default config");
+        g.set_keys(mode, "ctrl+z");
+        g.set_run(mode, "flatpak run com.example.Notes");
+        g.set_open(mode, Some("panel"));
+        g.set_goto(mode, Some(&other));
+        assert_eq!((g.keys(mode), g.run(mode), g.open(mode), g.goto(mode)), (Some("ctrl+z"), Some("flatpak run com.example.Notes"), Some("panel"), Some(other.as_str())));
+        assert!(m.validation().is_ok());
+        let text = m.draft.to_toml();
+        assert_eq!(Config::parse(&text).unwrap(), m.draft, "all four actions survive the file format");
+        // removing actions one at a time keeps the others; the last one removes the key
+        let mode = m.draft.modes.get_mut(&home).unwrap();
+        g.set_keys(mode, "");
+        g.set_run(mode, "   ");
+        assert_eq!((g.keys(mode), g.run(mode), g.open(mode)), (None, None, Some("panel")));
+        g.set_open(mode, None);
+        assert_eq!(g.trigger(mode).map(|t| t.goto.is_some()), Some(true));
+        g.set_goto(mode, None);
+        assert_eq!(mode.top_single, None);
+        assert!(!m.draft.to_toml().contains("top_single"));
+        // every gesture has its own slot
+        let mode = m.draft.modes.get_mut(&home).unwrap();
+        *mode = Mode::default();
+        for g in GESTURES {
+            g.set_keys(mode, "Print");
+        }
+        assert!(mode.side_double.is_some() && mode.top_single.is_some() && mode.top_double.is_some() && mode.top_hold.is_some());
+        Gesture::SideDouble.set_keys(mode, "");
+        assert_eq!(mode.side_double, None);
+        assert!(mode.top_hold.is_some());
+    }
+
+    #[test]
+    fn key_chords_are_judged_by_facet_core_and_presets_all_parse() {
+        for p in KEY_PRESETS {
+            assert_eq!(keys_problem(p), None, "{p}");
+            assert!(facet_core::keys::parse_chord(p).is_ok());
+        }
+        assert_eq!(keys_problem("super+F5"), None);
+        assert!(keys_problem("ctrl+shft+s").unwrap().contains("shft"));
+        assert!(keys_problem("ctrl+").unwrap().contains("missing"));
+        assert!(keys_problem("a+b+c+d+e+f+g").unwrap().contains("at most 6"));
+        assert!(keys_problem("PrintScrn").unwrap().contains("PrintScrn"));
+        // whatever keys_problem accepts, Config::parse accepts, and the reverse
+        for chord in ["Print", "ctrl+shft+s", "ctrl+", "F25", "f24", " ctrl + s "] {
+            let mut m = sample();
+            let (home, _) = names(&m);
+            Gesture::Hold.set_keys(m.draft.modes.get_mut(&home).unwrap(), chord);
+            assert_eq!(keys_problem(chord).is_none(), m.validation().is_ok(), "{chord}");
+        }
+        for (value, _) in OPEN_TARGETS {
+            assert!(!value.is_empty());
+        }
+    }
+
+    #[test]
+    fn describe_says_what_a_gesture_does() {
+        let m = sample();
+        let (home, other) = names(&m);
+        let label = |n: &str| m.display_label(n);
+        let mode = &m.draft.modes[&home];
+        assert_eq!(describe(Gesture::Single.trigger(mode), label), "Nothing");
+        assert_eq!(describe(Gesture::SideDouble.trigger(mode), label), format!("Switches to {}", m.display_label(&other)));
+        assert_eq!(describe(Gesture::Double.trigger(mode), label), "Opens the pen panel");
+        assert_eq!(describe(Gesture::Hold.trigger(mode), label), "Presses Print");
+        let all = Trigger { goto: Some(other.clone()), keys: Some("ctrl+s".into()), open: Some("panel".into()), run: Some("true".into()) };
+        assert_eq!(describe(Some(&all), label), format!("Presses ctrl+s, runs true, opens the pen panel, switches to {}", m.display_label(&other)));
+        assert_eq!(describe(Some(&Trigger::default()), label), "Nothing");
+    }
+
+    #[test]
+    fn the_default_config_has_one_mode_that_never_clicks() {
+        let m = sample();
+        let (home, other) = names(&m);
+        assert!(!never_clicks(&m.draft.modes[&home]));
+        assert!(never_clicks(&m.draft.modes[&other]));
+    }
+
+    #[test]
+    fn the_pressure_curve_is_map_pressure_and_the_ends_stay_apart() {
+        let t = Tuning::default();
+        let c = pressure_curve(&t, 101);
+        assert_eq!(c.len(), 101);
+        assert_eq!(c[0], [0.0, 0.0]);
+        assert_eq!(c[100], [1.0, 1.0]);
+        assert!(c.windows(2).all(|w| w[1][1] >= w[0][1] && w[1][0] > w[0][0]), "monotonic");
+        let at = |x: f32| c.iter().find(|p| (p[0] - x).abs() < 0.001).unwrap()[1];
+        assert_eq!(at(0.16), 0.0, "the floor maps to nothing");
+        assert_eq!(at(0.80), 1.0, "the ceiling is full pressure");
+        assert!((at(0.48) - 0.5).abs() < 0.01, "linear in between at gamma 1");
+        let soft = Tuning { pressure_gamma: 0.5, ..Tuning::default() };
+        let firm = Tuning { pressure_gamma: 2.0, ..Tuning::default() };
+        let mid = |t: &Tuning| pressure_curve(t, 101)[48][1];
+        assert!(mid(&soft) > mid(&t) && mid(&t) > mid(&firm));
+        assert_eq!(pressure_curve(&t, 0).len(), 2);
+
+        let mut t = Tuning::default();
+        t.pressure_floor = 0.95;
+        settle_pressure(&mut t, PressureEnd::Floor);
+        assert_eq!(t.pressure_floor, 0.74);
+        t.pressure_ceiling = 0.1;
+        settle_pressure(&mut t, PressureEnd::Ceiling);
+        assert_eq!(t.pressure_ceiling, 0.80);
+        // every pair the app can produce is one facet-core accepts
+        for f in 0..=94 {
+            let mut t = Tuning { pressure_floor: f as f64 / 100.0, pressure_ceiling: 0.0, ..Tuning::default() };
+            settle_pressure(&mut t, PressureEnd::Ceiling);
+            let cfg = Config { tuning: t, ..Config::default() };
+            assert!(cfg.validate().is_ok(), "floor {f}");
+        }
     }
 
     #[test]
@@ -326,13 +609,20 @@ mod tests {
     }
 
     #[test]
-    fn rename_rewrites_default_mode_and_every_goto() {
+    fn rename_rewrites_default_mode_and_every_goto_and_keeps_other_actions() {
         let mut m = sample();
-        m.rename_mode("ink", "draw").unwrap();
+        let (home, other) = names(&m);
+        // a gesture that both presses a key and switches to the default mode
+        let g = Gesture::Hold;
+        g.set_goto(m.draft.modes.get_mut(&other).unwrap(), Some(&home));
+        let keys_before = g.keys(&m.draft.modes[&other]).map(str::to_string);
+        assert!(keys_before.is_some(), "the sample binds top_hold to a key");
+        m.rename_mode(&home, "draw").unwrap();
         assert_eq!(m.draft.default_mode, "draw");
-        assert!(!m.draft.modes.contains_key("ink"));
-        assert_eq!(Gesture::Double.goto(&m.draft.modes["zoom"]), Some("draw"));
-        assert_eq!(Gesture::Single.goto(&m.draft.modes["precise"]), Some("draw"));
+        assert!(!m.draft.modes.contains_key(&home));
+        assert_eq!(Gesture::SideDouble.goto(&m.draft.modes[&other]), Some("draw"));
+        assert_eq!(g.goto(&m.draft.modes[&other]), Some("draw"));
+        assert_eq!(g.keys(&m.draft.modes[&other]).map(str::to_string), keys_before);
         assert!(m.validation().is_ok(), "no dangling goto after a rename");
         // and the result survives the file format
         assert_eq!(Config::parse(&m.draft.to_toml()).unwrap(), m.draft);
@@ -341,44 +631,51 @@ mod tests {
     #[test]
     fn rename_rejects_bad_and_taken_names_without_changing_anything() {
         let mut m = sample();
+        let (home, other) = names(&m);
         let before = m.draft.clone();
-        assert_eq!(m.rename_mode("zoom", "ink"), Err(NameError::Taken));
-        assert_eq!(m.rename_mode("zoom", ""), Err(NameError::Empty));
-        assert_eq!(m.rename_mode("zoom", "Zoom"), Err(NameError::BadChar('Z')));
-        assert_eq!(m.rename_mode("zoom", "zoom in"), Err(NameError::BadChar(' ')));
-        assert_eq!(m.rename_mode("zoom", &"z".repeat(33)), Err(NameError::TooLong));
+        assert_eq!(m.rename_mode(&other, &home), Err(NameError::Taken));
+        assert_eq!(m.rename_mode(&other, ""), Err(NameError::Empty));
+        assert_eq!(m.rename_mode(&other, "Zoom"), Err(NameError::BadChar('Z')));
+        assert_eq!(m.rename_mode(&other, "zoom in"), Err(NameError::BadChar(' ')));
+        assert_eq!(m.rename_mode(&other, &"z".repeat(33)), Err(NameError::TooLong));
         assert_eq!(m.rename_mode("gone", "here"), Err(NameError::NoSuchMode));
-        assert_eq!(m.rename_mode("zoom", "zoom"), Ok(()));
+        assert_eq!(m.rename_mode(&other, &other), Ok(()));
         assert_eq!(m.draft, before);
     }
 
     #[test]
     fn the_default_mode_cannot_be_deleted() {
         let mut m = sample();
-        assert_eq!(m.delete_mode("ink"), Err(DeleteBlocked::IsDefault));
-        assert!(m.draft.modes.contains_key("ink"));
+        let (home, _) = names(&m);
+        assert_eq!(m.delete_mode(&home), Err(DeleteBlocked::IsDefault));
+        assert!(m.draft.modes.contains_key(&home));
         // even with no references at all
-        m.clear_references("ink");
-        assert_eq!(m.delete_mode("ink"), Err(DeleteBlocked::IsDefault));
+        m.clear_references(&home);
+        assert_eq!(m.delete_mode(&home), Err(DeleteBlocked::IsDefault));
     }
 
     #[test]
     fn a_goto_target_cannot_be_deleted_until_the_reference_is_fixed() {
         let mut m = sample();
-        let blocked = m.delete_mode("zoom").unwrap_err();
-        assert_eq!(blocked, DeleteBlocked::Referenced(vec![Reference { mode: "ink".into(), gesture: Gesture::Double }]));
-        assert!(m.draft.modes.contains_key("zoom"));
+        let (home, other) = names(&m);
+        let third = m.add_mode();
+        let blocked = m.delete_mode(&other).unwrap_err();
+        assert_eq!(blocked, DeleteBlocked::Referenced(vec![Reference { mode: home.clone(), gesture: Gesture::SideDouble }]));
+        assert!(m.draft.modes.contains_key(&other));
         // fix 1: point the reference somewhere else
-        Gesture::Double.set_goto(m.draft.modes.get_mut("ink").unwrap(), Some("precise"));
-        assert_eq!(m.delete_mode("zoom"), Ok(()));
+        Gesture::SideDouble.set_goto(m.draft.modes.get_mut(&home).unwrap(), Some(&third));
+        assert_eq!(m.delete_mode(&other), Ok(()));
         assert!(m.validation().is_ok());
-        // fix 2: clear the references
-        assert!(matches!(m.delete_mode("precise"), Err(DeleteBlocked::Referenced(r)) if r.len() == 2));
-        assert_eq!(m.clear_references("precise"), 2);
-        assert_eq!(m.delete_mode("precise"), Ok(()));
+        // fix 2: clear the references; the gesture's other actions stay
+        Gesture::Hold.set_goto(m.draft.modes.get_mut(&home).unwrap(), Some(&third));
+        assert!(matches!(m.delete_mode(&third), Err(DeleteBlocked::Referenced(r)) if r.len() == 2));
+        assert_eq!(m.clear_references(&third), 2);
+        assert_eq!(m.draft.modes[&home].side_double, None, "a gesture that only switched mode is now unbound");
+        assert!(Gesture::Hold.keys(&m.draft.modes[&home]).is_some(), "top_hold still presses its key");
+        assert_eq!(m.delete_mode(&third), Ok(()));
         assert!(m.validation().is_ok());
-        assert_eq!(m.mode_names(), vec!["ink".to_string()]);
-        assert_eq!(m.delete_mode("precise"), Err(DeleteBlocked::NoSuchMode));
+        assert_eq!(m.mode_names(), vec![home.clone()]);
+        assert_eq!(m.delete_mode(&third), Err(DeleteBlocked::NoSuchMode));
     }
 
     #[test]
@@ -390,17 +687,16 @@ mod tests {
     }
 
     #[test]
-    fn set_default_and_goto_none_removes_the_key() {
+    fn set_default_and_labels() {
         let mut m = sample();
-        assert!(m.set_default("zoom"));
+        let (_, other) = names(&m);
+        assert!(m.set_default(&other));
         assert!(!m.set_default("nope"));
-        assert_eq!(m.draft.default_mode, "zoom");
-        assert_eq!(m.delete_blocked("zoom"), Some(DeleteBlocked::IsDefault));
-        Gesture::Double.set_goto(m.draft.modes.get_mut("zoom").unwrap(), None);
-        assert_eq!(m.draft.modes["zoom"].top_double, None);
-        assert!(!m.draft.to_toml().contains("top_double = { goto = \"ink\" }"));
-        assert_eq!(m.display_label("zoom"), "Zoom");
-        m.draft.modes.get_mut("zoom").unwrap().label = None;
-        assert_eq!(m.display_label("zoom"), "zoom");
+        assert_eq!(m.draft.default_mode, other);
+        assert_eq!(m.delete_blocked(&other), Some(DeleteBlocked::IsDefault));
+        let label = m.draft.modes[&other].label.clone().expect("the sample labels its modes");
+        assert_eq!(m.display_label(&other), label);
+        m.draft.modes.get_mut(&other).unwrap().label = None;
+        assert_eq!(m.display_label(&other), other);
     }
 }

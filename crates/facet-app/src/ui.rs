@@ -2,14 +2,16 @@
 //! Pen and touch rules: every target is at least 44 px (`theme::TARGET`), nothing is revealed by hover,
 //! and state is never carried by colour alone (every dot sits next to words).
 
-use crate::edit::{self, DeleteBlocked, EditModel, Gesture, GESTURES};
+mod bindings;
+
+use crate::edit::{self, DeleteBlocked, EditModel, Gesture, PressureEnd, TOP_GESTURES};
 use crate::service::{self, Service};
 use crate::store::{self, Loaded};
 use crate::system::{self, Source, SystemInfo};
 use crate::theme::*;
 use crate::paths;
 use eframe::egui::{self, text::LayoutJob, Align, Color32, FontId, Layout, Margin, RichText, Sense, TextFormat};
-use facet_core::{DeviceStatus, DragAction, Tuning};
+use facet_core::{DeviceStatus, DragAction, Mode, Tuning};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -105,9 +107,18 @@ impl App {
             shot,
         };
         // Screenshot runs only: show the unsaved state without anyone clicking.
-        if app.shot.is_some() && env("FACET_SHOT_EDIT").is_some() {
-            app.model.draft.tuning.scroll_mm_per_detent = 6.5;
-            app.model.draft.tuning.natural_scroll = false;
+        if let Some(what) = env("FACET_SHOT_EDIT").filter(|_| app.shot.is_some()) {
+            if what == "bindings" {
+                // A gesture with several actions, one of them a chord that is not one yet.
+                if let Some(mode) = app.model.draft.modes.get_mut(&app.selected) {
+                    Gesture::Single.set_keys(mode, "ctrl+shft+s");
+                    Gesture::Single.set_run(mode, "flatpak run org.example.Notes");
+                }
+            } else {
+                app.model.draft.tuning.scroll_mm_per_detent = 6.5;
+                app.model.draft.tuning.natural_scroll = false;
+                app.model.draft.tuning.pressure_gamma = 0.6;
+            }
             // ...and, when asked, push that edit through the real Save path.
             if env("FACET_SHOT_SAVE").is_some() {
                 app.save();
@@ -277,24 +288,30 @@ fn text_field(ui: &mut egui::Ui, buf: &mut String, hint: &str) -> egui::Response
     )
 }
 
-/// − slider + : the slider for a drag, the buttons for exact single steps with a pen.
-fn stepped_f64(ui: &mut egui::Ui, value: &mut f64, range: std::ops::RangeInclusive<f64>, step: f64, unit: &str) {
+/// − slider + : the slider for a drag, the buttons for exact single steps with a pen. Returns true when the
+/// value changed.
+fn stepped_f64(ui: &mut egui::Ui, value: &mut f64, range: std::ops::RangeInclusive<f64>, step: f64, unit: &str) -> bool {
     let (lo, hi) = (*range.start(), *range.end());
+    let before = *value;
+    // Decimals the step needs: 0.1 -> 1, 0.05 and 0.01 -> 2.
+    let decimals: usize = if (step * 10.0).fract().abs() < 1e-9 { 1 } else { 2 };
     ui.horizontal(|ui| {
         if button(ui, *value > lo, "\u{2212}").clicked() {
             *value -= step;
         }
         ui.scope(|ui| {
             ui.visuals_mut().selection.bg_fill = ACCENT;
-            ui.add(egui::Slider::new(value, range).step_by(step).fixed_decimals(1).suffix(unit).trailing_fill(true));
+            ui.add(egui::Slider::new(value, range).step_by(step).fixed_decimals(decimals).suffix(unit).trailing_fill(true));
         });
         if button(ui, *value < hi, "+").clicked() {
             *value += step;
         }
     });
-    // Keep the file tidy: one decimal, inside the offered range.
-    *value = ((*value / step).round() * step * 10.0).round() / 10.0;
+    // Keep the file tidy: on the step grid, no float dust, inside the offered range.
+    let scale = 10f64.powi(decimals as i32);
+    *value = ((*value / step).round() * step * scale).round() / scale;
     *value = value.clamp(lo, hi);
+    *value != before
 }
 
 fn bar(ui: &mut egui::Ui, fraction: f32) {
@@ -466,7 +483,7 @@ impl App {
                             dot(ui, color);
                             ui.label(RichText::new(state).color(TEXT));
                         });
-                        ui.label(meta(self.cfg_path.display().to_string()));
+                        ui.label(meta(paths::shown(&self.cfg_path)));
                         if let Some((is_err, text)) = &self.notice {
                             ui.label(RichText::new(text).size(SIZE_META).color(if *is_err { DANGER } else { TEXT_2 }));
                         }
@@ -533,9 +550,9 @@ impl App {
         egui::Frame::new().fill(accent_soft()).stroke(line(1.0, accent_border())).corner_radius(R_CARD).inner_margin(Margin::same(SP_LG as i8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 4.0;
-            ui.label(RichText::new("Safety rule").strong());
+            ui.label(RichText::new("Way back").strong());
             ui.label(format!(
-                "Holding the top button always returns to the default mode ({default_label}) from any other mode, whatever is configured here. A mode can never trap the pen."
+                "If top hold is unbound in a mode other than the default, holding the top button returns to the default mode ({default_label}). Bind it there and that mode needs another way back, such as a side double-click."
             ));
         });
 
@@ -570,56 +587,77 @@ impl App {
             }
         });
 
+        let never_clicks = edit::never_clicks(mode);
         card(ui, |ui| {
-            section(ui, "Side button + drag");
+            section(ui, "Tip on the screen");
+            note(ui, "What touching the screen with the tip does, with no button held.");
+            ui.horizontal_wrapped(|ui| {
+                for (a, title) in [(DragAction::Passthrough, "Click and draw"), (DragAction::Scroll, "Pan"), (DragAction::Zoom, "Zoom")] {
+                    if chip(ui, mode.tip_drag == a, title).clicked() {
+                        mode.tip_drag = a;
+                    }
+                }
+            });
+            note(ui, match mode.tip_drag {
+                DragAction::Passthrough => "The pen clicks, drags and draws with pressure.",
+                DragAction::Scroll => "The tip pans the page and never clicks: a full switch, like a hand tool. Use the touchscreen or trackpad to click while in this mode.",
+                DragAction::Zoom => "The tip zooms (up = in, down = out) and never clicks: a full switch. Use the touchscreen or trackpad to click while in this mode.",
+            });
+        });
+
+        card(ui, |ui| {
+            section(ui, "Side button + tip");
             note(ui, "What happens when you hold the side button and drag the pen on the screen.");
             ui.horizontal_wrapped(|ui| {
-                for (a, title) in [(DragAction::Passthrough, "Right click"), (DragAction::Scroll, "Scroll"), (DragAction::Zoom, "Zoom")] {
+                for (a, title) in [(DragAction::Passthrough, "Right click"), (DragAction::Scroll, "Pan"), (DragAction::Zoom, "Zoom")] {
                     if chip(ui, mode.side_drag == a, title).clicked() {
                         mode.side_drag = a;
                     }
                 }
             });
-            note(ui, match mode.side_drag {
-                DragAction::Passthrough => "The side button stays what the hardware sends: a right click.",
-                DragAction::Scroll => "The page follows the pen, up/down and left/right. Side + tap without moving is still a right click.",
-                DragAction::Zoom => "Drag up to zoom in, down to zoom out (Ctrl + wheel). Side + tap without moving is still a right click.",
+            note(ui, match (mode.side_drag, never_clicks) {
+                (DragAction::Passthrough, false) => "The side button stays what the hardware sends: a right click, or a right drag.",
+                (DragAction::Passthrough, true) => "Nothing: the tip never clicks in this mode, so side + tip does not right click either.",
+                (DragAction::Scroll, false) => "The page follows the pen, up/down and left/right. Side + tap without moving is still a right click.",
+                (DragAction::Zoom, false) => "Drag up to zoom in, down to zoom out (Ctrl + wheel). Side + tap without moving is still a right click.",
+                (DragAction::Scroll, true) => "The page follows the pen. Press the side button during a drag to switch to this, release to switch back.",
+                (DragAction::Zoom, true) => "Swipe up to zoom in, down to zoom out. Press the side button during a drag and the drag becomes a zoom; release and it is what the tip does again.",
             });
         });
 
         card(ui, |ui| {
-            section(ui, "Top button");
-            note(ui, "Each gesture can switch to a mode. The pen reports a gesture once, after you let go.");
-            for g in GESTURES {
-                ui.add_space(4.0);
-                ui.label(RichText::new(g.title()).strong());
-                if g == Gesture::Hold && !is_default {
-                    text_row(ui, |ui| {
-                        dot(ui, ACCENT);
-                        ui.label(format!("Always returns to {default_label} (safety rule). Not configurable outside the default mode."));
-                    });
-                    if let Some(stored) = g.goto(mode).map(str::to_string) {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(meta(format!("facet.toml also says top_hold switches to \"{stored}\" here. The service ignores it.")));
-                            if button(ui, true, "Remove it").clicked() {
-                                g.set_goto(mode, None);
-                            }
-                        });
+            section(ui, "Eraser end on the screen");
+            note(ui, "What touching the screen with the eraser end does. Needs no Bluetooth, unlike the top button.");
+            ui.horizontal_wrapped(|ui| {
+                for (a, title) in [(DragAction::Passthrough, "Erase"), (DragAction::Scroll, "Pan"), (DragAction::Zoom, "Zoom")] {
+                    if chip(ui, mode.eraser_drag == a, title).clicked() {
+                        mode.eraser_drag = a;
                     }
-                    continue;
                 }
-                let current = g.goto(mode).map(str::to_string);
-                ui.horizontal_wrapped(|ui| {
-                    if chip(ui, current.is_none(), "Nothing").clicked() {
-                        g.set_goto(mode, None);
-                    }
-                    for (n, label) in &labels {
-                        let text = if *n == name { format!("{label} (this mode)") } else { label.clone() };
-                        if chip(ui, current.as_deref() == Some(n.as_str()), &text).clicked() {
-                            g.set_goto(mode, Some(n));
-                        }
-                    }
-                });
+            });
+            note(ui, match mode.eraser_drag {
+                DragAction::Passthrough => "Erases, as the pen does by itself.",
+                DragAction::Scroll => "The page follows the eraser end.",
+                DragAction::Zoom => "Up or right zooms in, down or left zooms out.",
+            });
+        });
+
+        let cx = bindings::Binding { mode_name: &name, is_default, default_label: &default_label, labels: &labels };
+        card(ui, |ui| {
+            section(ui, "Side button");
+            note(ui, "Two quick side clicks while the pen hovers. Each gesture can do any mix of the four actions; they fire together.");
+            bindings::binding_editor(ui, mode, Gesture::SideDouble, &cx);
+            if Gesture::SideDouble.trigger(mode).is_some() && !never_clicks {
+                note(ui, "While this is bound, a single side click in hover waits 0.4 s to see whether a second one follows. Side + touching the screen is never delayed.");
+            }
+        });
+
+        card(ui, |ui| {
+            section(ui, "Top button");
+            note(ui, "Needs the pen's Bluetooth link. The pen decides single, double or hold itself and reports once, after you let go.");
+            for g in TOP_GESTURES {
+                ui.add_space(SP_MD);
+                bindings::binding_editor(ui, mode, g, &cx);
             }
         });
 
@@ -679,7 +717,7 @@ impl App {
                         });
                     }
                     let n = refs.len();
-                    if button(ui, true, &format!("Clear {n} reference{} (those gestures then do nothing)", if n == 1 { "" } else { "s" })).clicked() {
+                    if button(ui, true, &format!("Clear {n} reference{} (those gestures stop switching mode)", if n == 1 { "" } else { "s" })).clicked() {
                         action = Some(Action::ClearReferences);
                     }
                 }
@@ -769,6 +807,29 @@ fn tuning_page(ui: &mut egui::Ui, t: &mut Tuning) {
         note(ui, if t.natural_scroll { "The page follows the pen, like a touchscreen. This is the default." } else { "Like a mouse wheel: moving the pen down scrolls down." });
     });
     card(ui, |ui| {
+        section(ui, "Tip feel");
+        note(ui, "How hard you press against how much pressure apps receive. Stretch the range this pen really reports to the full range.");
+        ui.columns(2, |cols| {
+            let ui = &mut cols[0];
+            ui.label("Lightest touch");
+            if stepped_f64(ui, &mut t.pressure_floor, 0.0..=0.94, 0.01, "") {
+                edit::settle_pressure(t, PressureEnd::Floor);
+            }
+            note(ui, format!("Raw pressure that becomes 0, as a fraction of the pen's range. Default {:.2}.", defaults.pressure_floor));
+            ui.add_space(SP_MD);
+            ui.label("Full pressure");
+            if stepped_f64(ui, &mut t.pressure_ceiling, 0.06..=1.0, 0.01, "") {
+                edit::settle_pressure(t, PressureEnd::Ceiling);
+            }
+            note(ui, format!("Raw pressure that counts as a full press. Default {:.2}. Kept at least {:.2} above the lightest touch.", defaults.pressure_ceiling, edit::PRESSURE_MIN_SPAN));
+            ui.add_space(SP_MD);
+            ui.label("Curve");
+            stepped_f64(ui, &mut t.pressure_gamma, 0.2..=5.0, 0.05, "");
+            note(ui, format!("1.00 is a straight line. Below 1 is softer (more ink for less force), above 1 is firmer. Default {:.2}.", defaults.pressure_gamma));
+            pressure_preview(&mut cols[1], t);
+        });
+    });
+    card(ui, |ui| {
         ui.horizontal(|ui| {
             if button(ui, *t != defaults, "Reset tuning to defaults").clicked() {
                 *t = defaults.clone();
@@ -776,6 +837,28 @@ fn tuning_page(ui: &mut egui::Ui, t: &mut Tuning) {
             note(ui, "Changes the draft only. Nothing is written until you Save.");
         });
     });
+}
+
+/// The tip-feel curve as the service will apply it (`edit::pressure_curve` = `Tuning::map_pressure`).
+fn pressure_preview(ui: &mut egui::Ui, t: &Tuning) {
+    use egui::{pos2, vec2, Align2, Shape};
+    ui.label(meta("Preview: what apps receive"));
+    let side = ui.available_width().min(300.0);
+    let (outer, _) = ui.allocate_exact_size(vec2(side, side * 0.72 + 26.0), Sense::hover());
+    let plot = egui::Rect::from_min_max(pos2(outer.left() + 6.0, outer.top() + 6.0), pos2(outer.right() - 6.0, outer.bottom() - 26.0));
+    let p = ui.painter();
+    p.rect_filled(plot, R_CONTROL, CANVAS);
+    let at = |x: f32, y: f32| pos2(plot.left() + x * plot.width(), plot.bottom() - y * plot.height());
+    // The untouched pen for comparison: raw pressure straight through.
+    p.extend(Shape::dashed_line(&[at(0.0, 0.0), at(1.0, 1.0)], line(1.0, SEPARATOR), 6.0, 5.0));
+    for (x, name) in [(t.pressure_floor as f32, "lightest"), (t.pressure_ceiling as f32, "full")] {
+        p.line_segment([at(x, 0.0), at(x, 1.0)], line(1.0, SEPARATOR));
+        p.text(pos2(at(x, 0.0).x, plot.bottom() + 4.0), Align2::CENTER_TOP, name, FontId::proportional(SIZE_META), TEXT_2);
+    }
+    let points: Vec<egui::Pos2> = edit::pressure_curve(t, 97).into_iter().map(|[x, y]| at(x, y)).collect();
+    p.add(Shape::line(points, line(2.5, ACCENT)));
+    p.text(plot.left_top() + vec2(8.0, 6.0), Align2::LEFT_TOP, "apps receive", FontId::proportional(SIZE_META), TEXT_2);
+    p.text(plot.right_bottom() + vec2(-8.0, -6.0), Align2::RIGHT_BOTTOM, "you press", FontId::proportional(SIZE_META), TEXT_2);
 }
 
 // ---------- system ----------
@@ -786,14 +869,14 @@ fn system_page(ui: &mut egui::Ui, source: &Source, s: &SystemInfo) {
             card(ui, |ui| {
                 section(ui, "System");
                 ui.label("Not available on this OS.");
-                note(ui, "This page reads Linux sysfs and procfs. On the Surface it shows power profile, zram, swappiness, memory, battery and thermals.");
+                note(ui, "This page reads Linux sysfs and procfs. On a Surface it shows power profile, zram, swappiness, memory, battery and thermals.");
             });
             return;
         }
         Source::Fixture(p) => {
             text_row(ui, |ui| {
                 dot(ui, WARNING);
-                ui.label(meta(format!("Fixture data from {} (FACET_SYSROOT), not this machine.", p.display())));
+                ui.label(meta(format!("Fixture data from {} (FACET_SYSROOT), not this machine.", paths::shown(p))));
             });
         }
         Source::Host => {}
@@ -870,7 +953,7 @@ fn system_page(ui: &mut egui::Ui, source: &Source, s: &SystemInfo) {
             }
         });
     });
-    note(ui, "Read-only. System settings are set by the fleet's surface-tuning data, not by this app. Refreshes every second.");
+    note(ui, "Read-only. This app does not change system settings. Refreshes every second.");
 }
 
 // ---------- frame ----------
