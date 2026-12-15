@@ -1,6 +1,5 @@
 //! Read-only system page: power profile, zram, swappiness, memory, battery and thermals from sysfs/procfs.
-//! This module only ever opens files for reading. System knobs are changed by the fleet's surface-tuning data,
-//! never from here.
+//! This module only ever opens files for reading. System settings are never changed from here.
 
 use std::fs;
 use std::path::{Path, PathBuf};
