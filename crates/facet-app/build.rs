@@ -9,20 +9,23 @@ fn main() {
     let root = Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("assets/trainer");
     println!("cargo:rerun-if-changed={}", root.display());
     let mut clips: Vec<(String, Vec<String>)> = Vec::new();
-    if let Ok(dirs) = std::fs::read_dir(&root) {
-        for dir in dirs.flatten().filter(|d| d.path().is_dir()) {
-            println!("cargo:rerun-if-changed={}", dir.path().display());
-            let mut frames: Vec<String> = std::fs::read_dir(dir.path())
+    // No assets directory at all is allowed; a directory that cannot be read is a build error, or a clip
+    // would silently come out short.
+    let listing = |dir: &Path| -> Vec<std::path::PathBuf> {
+        let entries = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("cannot list {}: {e}", dir.display()));
+        entries.map(|e| e.unwrap_or_else(|e| panic!("cannot read an entry of {}: {e}", dir.display())).path()).collect()
+    };
+    if root.exists() {
+        for dir in listing(&root).into_iter().filter(|d| d.is_dir()) {
+            println!("cargo:rerun-if-changed={}", dir.display());
+            let mut frames: Vec<String> = listing(&dir)
                 .into_iter()
-                .flatten()
-                .flatten()
-                .map(|f| f.path())
                 .filter(|p| p.extension().is_some_and(|e| e == "webp"))
                 .map(|p| p.display().to_string())
                 .collect();
             frames.sort();
             if !frames.is_empty() {
-                clips.push((dir.file_name().to_string_lossy().into_owned(), frames));
+                clips.push((dir.file_name().unwrap_or_default().to_string_lossy().into_owned(), frames));
             }
         }
     }

@@ -961,7 +961,9 @@ impl App {
     fn screenshot(&mut self, ctx: &egui::Context) {
         let Some(path) = self.shot.clone() else { return };
         self.frames += 1;
-        if self.frames >= 8 && !self.shot_asked && self.started.elapsed() >= self.shot_after {
+        // A Trainer clip still decoding would be caught on an early frame: wait for it.
+        let clip_ready = self.trainer.as_ref().is_none_or(|t| t.clip_ready());
+        if self.frames >= 8 && !self.shot_asked && self.started.elapsed() >= self.shot_after && clip_ready {
             self.shot_asked = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
         }

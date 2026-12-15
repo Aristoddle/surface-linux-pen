@@ -202,7 +202,8 @@ impl Player {
 
     /// When the next frame is due, for `request_repaint_after`.
     pub fn next_frame_in(&self) -> Duration {
-        if self.pinned.is_some() && self.loaded() {
+        // Nothing moves: a held frame, or a clip that is missing or failed. Decoded frames wake the UI themselves.
+        if (self.pinned.is_some() && self.loaded()) || self.frames.is_empty() {
             return Duration::from_secs(1);
         }
         let period = 1_000_000 / FPS as u128;

@@ -5,7 +5,7 @@
 
 use facet_core::PenLive;
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, ErrorKind};
+use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -70,8 +70,11 @@ pub fn connect_reason(path: &Path, e: &std::io::Error) -> String {
 #[derive(Debug)]
 struct Shared {
     feed: Feed,
-    latest: Option<PenLive>,
+    /// The newest lines, oldest first; the last one is the pen's present state.
     history: VecDeque<PenLive>,
+    /// Times a connection (or a replay) began. A reader that sees this change knows the lines before and
+    /// after it are not one continuous story.
+    connections: u64,
     /// Lines received since the start; the newest line in `history` has number `received - 1`.
     received: u64,
     /// Lines that were not valid `PenLive` JSON, and the last such problem.
@@ -84,6 +87,7 @@ struct Shared {
 pub struct Snapshot {
     pub feed: Feed,
     pub latest: Option<PenLive>,
+    pub connections: u64,
     pub received: u64,
     pub rejected: u64,
     pub last_problem: Option<String>,
@@ -104,7 +108,7 @@ impl Drop for Handle {
 impl Handle {
     /// Start the worker. `wake` is called after every change (the UI asks for a repaint there).
     pub fn spawn(source: Source, wake: impl Fn() + Send + 'static) -> Handle {
-        let shared = Arc::new(Mutex::new(Shared { feed: Feed::Connecting, latest: None, history: VecDeque::new(), received: 0, rejected: 0, last_problem: None }));
+        let shared = Arc::new(Mutex::new(Shared { feed: Feed::Connecting, history: VecDeque::new(), connections: 0, received: 0, rejected: 0, last_problem: None }));
         let stop = Arc::new(AtomicBool::new(false));
         let worker = Worker { shared: shared.clone(), stop: stop.clone(), wake: Box::new(wake) };
         let src = source.clone();
@@ -124,7 +128,7 @@ impl Handle {
 
     pub fn snapshot(&self) -> Snapshot {
         let s = self.shared.lock().unwrap();
-        Snapshot { feed: s.feed.clone(), latest: s.latest.clone(), received: s.received, rejected: s.rejected, last_problem: s.last_problem.clone() }
+        Snapshot { feed: s.feed.clone(), latest: s.history.back().cloned(), connections: s.connections, received: s.received, rejected: s.rejected, last_problem: s.last_problem.clone() }
     }
 
     /// The lines numbered `*cursor` and later, oldest first, and moves the cursor past them. A reader that
@@ -154,6 +158,9 @@ impl Worker {
         let changed = {
             let mut s = self.shared.lock().unwrap();
             let changed = s.feed != feed;
+            if changed && matches!(feed, Feed::Live | Feed::Replay { done: false }) {
+                s.connections += 1;
+            }
             s.feed = feed;
             changed
         };
@@ -166,11 +173,12 @@ impl Worker {
         if line.trim().is_empty() {
             return;
         }
+        // Parse before taking the lock: the UI thread takes the same lock for its snapshots.
+        let parsed = PenLive::from_line(line);
         {
             let mut s = self.shared.lock().unwrap();
-            match PenLive::from_line(line) {
+            match parsed {
                 Ok(p) => {
-                    s.latest = Some(p.clone());
                     s.history.push_back(p);
                     if s.history.len() > HISTORY_CAP {
                         s.history.pop_front();
@@ -220,15 +228,24 @@ impl Worker {
 
     /// Read lines until the other side closes or fails; returns why it ended.
     fn read_until_closed(&self, stream: UnixStream) -> String {
-        // A timeout only so the thread notices the app closing; a quiet pen is not an error.
-        let _ = stream.set_read_timeout(Some(WAKE));
+        // A timeout only so the thread notices the app closing; a quiet pen is not an error. Without it a
+        // quiet socket would hold this thread for good, so a socket that refuses it is not used.
+        if let Err(e) = stream.set_read_timeout(Some(WAKE)) {
+            return format!("Cannot set a read timeout on the live feed: {e}. Trying again.");
+        }
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
         loop {
             if self.stopping() {
                 return "The app is closing.".into();
             }
-            match reader.read_line(&mut line) {
+            // Never read more than a line's worth at once: something that sends without ever ending a line
+            // is not the feed, and must not grow `line` or keep this loop from checking `stopping`.
+            let room = MAX_LINE.saturating_sub(line.len()) as u64;
+            if room == 0 {
+                return "The live feed sent a line that never ended. Trying again.".into();
+            }
+            match (&mut reader).take(room).read_line(&mut line) {
                 Ok(0) => return "The pen service closed the live feed. Trying again.".into(),
                 Ok(_) if line.ends_with('\n') => {
                     self.push_line(&line);
@@ -236,13 +253,8 @@ impl Worker {
                 }
                 // A partial line before a timeout: keep it and read the rest.
                 Ok(_) => {}
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
-                    // Whatever arrived before the timeout stays in `line`. Something that never ends a line
-                    // is not the feed: drop it rather than grow without bound.
-                    if line.len() > MAX_LINE {
-                        line.clear();
-                    }
-                }
+                // Whatever arrived before the timeout stays in `line`.
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
                 Err(e) => return format!("Reading the live feed failed: {e}. Trying again."),
             }
         }
@@ -372,7 +384,24 @@ mod tests {
         conn.write_all(line(40, false).as_bytes()).unwrap();
         wait_for("line after reconnect", || h.snapshot().received == 4);
         assert_eq!(h.snapshot().feed, Feed::Live);
+        assert_eq!(h.snapshot().connections, 2, "readers can tell the lines come from a second connection");
         assert_eq!(h.take_new(&mut cursor).iter().map(|p| p.t_ms).collect::<Vec<_>>(), [40]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_sender_that_never_ends_a_line_is_dropped_not_buffered() {
+        let dir = temp_dir("endless");
+        let path = dir.join("live.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let h = Handle::spawn(Source::Socket(path), || {});
+        let (mut conn, _) = listener.accept().unwrap();
+        // More than MAX_LINE bytes with no newline. The reader gives the connection up; writes then fail or
+        // the reader reconnects, either way it says why.
+        let junk = vec![b'x'; MAX_LINE + 4096];
+        let _ = conn.write_all(&junk);
+        wait_for("gave up on the endless line", || matches!(h.snapshot().feed, Feed::Unavailable(ref why) if why.contains("never ended")) || h.snapshot().connections >= 2);
+        assert_eq!(h.snapshot().received, 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 

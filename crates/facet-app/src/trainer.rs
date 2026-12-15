@@ -2,7 +2,7 @@
 //! Pure: detectors read a time-ordered slice of `PenLive` and a clock value; `Session` is a state machine
 //! driven by `observe` and `tick` with the time passed in. Nothing here reads a socket or draws.
 
-use facet_core::PenLive;
+use facet_core::{PenLive, Top};
 
 /// Every number a detector compares against. Distances are fractions of the screen (`PenLive::x`/`y`),
 /// pressure is a fraction of the pen's range, times are milliseconds.
@@ -39,10 +39,6 @@ pub const LIMITS: Limits = Limits {
     eraser_min_travel: 0.03,
     tick_ms: 900,
 };
-
-pub const TOP_SINGLE: &str = "top_single";
-pub const TOP_DOUBLE: &str = "top_double";
-pub const TOP_HOLD: &str = "top_hold";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
@@ -204,13 +200,13 @@ fn side_drag(events: &[PenLive], counts: impl Fn(&PenLive) -> bool) -> f32 {
 }
 
 /// The first line after the start whose top-button gesture is new and is `gesture`.
-fn top_gesture(start: &Start, events: &[PenLive], gesture: &str) -> Option<usize> {
+fn top_gesture(start: &Start, events: &[PenLive], gesture: Top) -> Option<usize> {
     // With nothing known about the start, the first line is the baseline and cannot itself count.
     let (base, from) = match &start.state {
         Some(s) => (s.top_seq, 0),
         None => (events.first()?.top_seq, 1),
     };
-    events.iter().enumerate().skip(from).find(|(_, e)| e.top_seq > base && e.last_top.as_deref() == Some(gesture)).map(|(i, _)| i)
+    events.iter().enumerate().skip(from).find(|(_, e)| e.top_seq > base && e.last_top.as_deref() == Some(gesture.name())).map(|(i, _)| i)
 }
 
 /// Has `step` been done? `events` are the lines received since the step began, oldest first; `now_ms` is
@@ -246,12 +242,12 @@ pub fn detect(step: Step, start: &Start, events: &[PenLive], now_ms: u64) -> Ver
         Step::SideTap => strokes(start, events).iter().any(|s| s.length_ms().is_some_and(|ms| ms < l.side_tap_max_ms) && s.samples.iter().all(|e| e.side)),
         Step::SideDrag => side_drag(events, |_| true) > l.drag_min_dy,
         Step::Eraser => strokes(start, events).iter().any(|s| s.samples.iter().all(|e| e.eraser) && s.travel() > l.eraser_min_travel),
-        Step::TopSingle => top_gesture(start, events, TOP_SINGLE).is_some(),
-        Step::TopDouble => top_gesture(start, events, TOP_DOUBLE).is_some(),
-        Step::TopHold => top_gesture(start, events, TOP_HOLD).is_some(),
+        Step::TopSingle => top_gesture(start, events, Top::Single).is_some(),
+        Step::TopDouble => top_gesture(start, events, Top::Double).is_some(),
+        Step::TopHold => top_gesture(start, events, Top::Hold).is_some(),
         Step::Zoom => {
             let start_mode = start.state.as_ref().or(events.first()).map(|s| s.mode.clone()).unwrap_or_default();
-            top_gesture(start, events, TOP_DOUBLE).is_some_and(|i| side_drag(&events[i..], |e| e.mode != start_mode) > l.drag_min_dy)
+            top_gesture(start, events, Top::Double).is_some_and(|i| side_drag(&events[i..], |e| e.mode != start_mode) > l.drag_min_dy)
         }
     };
     if done {
@@ -380,6 +376,16 @@ impl Session {
         self.begin(to, now_ms);
     }
 
+    /// The feed broke off or a new connection began: nothing known before this moment can be trusted (the
+    /// pen service may have restarted and be counting top-button gestures from zero again). The step in
+    /// progress begins again knowing nothing, so the next line received is its baseline. Results are kept.
+    pub fn interrupt(&mut self, now_ms: u64) {
+        self.last = None;
+        if let Phase::Waiting(i) = self.phase {
+            self.begin(i, now_ms);
+        }
+    }
+
     /// The page was hidden for a while: what the pen did meanwhile counts for nothing. `latest` is the
     /// newest line that arrived while away (None: nothing did). The step in progress begins again.
     pub fn resume(&mut self, latest: Option<PenLive>, now_ms: u64) {
@@ -436,10 +442,10 @@ pub mod tests {
         p.eraser = true;
         p
     }
-    fn top(t: u64, seq: u64, gesture: &str) -> PenLive {
+    fn top(t: u64, seq: u64, gesture: Top) -> PenLive {
         at(t, |p| {
             p.top_seq = seq;
-            p.last_top = Some(gesture.into());
+            p.last_top = Some(gesture.name().into());
         })
     }
     fn mode(mut p: PenLive, m: &str) -> PenLive {
@@ -604,8 +610,8 @@ pub mod tests {
 
     #[test]
     fn top_button_gestures_count_only_when_new_and_of_the_right_kind() {
-        let start = Start { t_ms: 1000, state: Some(top(900, 4, TOP_DOUBLE)) };
-        for (step, right, wrong) in [(Step::TopSingle, TOP_SINGLE, TOP_DOUBLE), (Step::TopDouble, TOP_DOUBLE, TOP_SINGLE), (Step::TopHold, TOP_HOLD, TOP_SINGLE)] {
+        let start = Start { t_ms: 1000, state: Some(top(900, 4, Top::Double)) };
+        for (step, right, wrong) in [(Step::TopSingle, Top::Single, Top::Double), (Step::TopDouble, Top::Double, Top::Single), (Step::TopHold, Top::Hold, Top::Single)] {
             assert!(done(step, &start, &[top(1200, 5, right)], 1200), "{step:?}");
             // nearest wrong gesture: a new gesture of another kind
             assert!(!done(step, &start, &[top(1200, 5, wrong)], 2000), "{step:?}");
@@ -622,23 +628,23 @@ pub mod tests {
 
     #[test]
     fn zoom_is_a_double_click_then_a_side_drag_in_another_mode() {
-        let start = Start { t_ms: 1000, state: Some(top(900, 2, TOP_SINGLE)) };
+        let start = Start { t_ms: 1000, state: Some(top(900, 2, Top::Single)) };
         let z = |p| mode(p, "zoom");
-        let good = [z(top(1200, 3, TOP_DOUBLE)), z(side(top(1400, 3, TOP_DOUBLE))), z(side(touch(1500, 0.5, 0.40, 0.4))), z(side(touch(1700, 0.5, 0.47, 0.4)))];
+        let good = [z(top(1200, 3, Top::Double)), z(side(top(1400, 3, Top::Double))), z(side(touch(1500, 0.5, 0.40, 0.4))), z(side(touch(1700, 0.5, 0.47, 0.4)))];
         assert!(done(Step::Zoom, &start, &good, 1700));
         assert!(!done(Step::Zoom, &start, &good[..3], 1600), "not until the drag has moved");
         // nearest wrong gestures: the side drag without the double click; the double click with a plain drag;
         // the drag while still in the starting mode; the drag before the double click
         let no_click = [z(side(touch(1500, 0.5, 0.40, 0.4))), z(side(touch(1700, 0.5, 0.47, 0.4)))];
         assert!(!done(Step::Zoom, &start, &no_click, 2000));
-        let plain_drag = [z(top(1200, 3, TOP_DOUBLE)), z(touch(1500, 0.5, 0.40, 0.4)), z(touch(1700, 0.5, 0.47, 0.4))];
+        let plain_drag = [z(top(1200, 3, Top::Double)), z(touch(1500, 0.5, 0.40, 0.4)), z(touch(1700, 0.5, 0.47, 0.4))];
         assert!(!done(Step::Zoom, &start, &plain_drag, 2000));
-        let same_mode = [top(1200, 3, TOP_DOUBLE), side(touch(1500, 0.5, 0.40, 0.4)), side(touch(1700, 0.5, 0.47, 0.4))];
+        let same_mode = [top(1200, 3, Top::Double), side(touch(1500, 0.5, 0.40, 0.4)), side(touch(1700, 0.5, 0.47, 0.4))];
         assert!(!done(Step::Zoom, &start, &same_mode, 2000));
-        let drag_first = [z(side(touch(1100, 0.5, 0.40, 0.4))), z(side(touch(1150, 0.5, 0.47, 0.4))), z(hover(1180)), z(top(1200, 3, TOP_DOUBLE))];
+        let drag_first = [z(side(touch(1100, 0.5, 0.40, 0.4))), z(side(touch(1150, 0.5, 0.47, 0.4))), z(hover(1180)), z(top(1200, 3, Top::Double))];
         assert!(!done(Step::Zoom, &start, &drag_first, 2000));
         // before the step: the double click is older than the step
-        let old = Start { t_ms: 1000, state: Some(z(top(900, 3, TOP_DOUBLE))) };
+        let old = Start { t_ms: 1000, state: Some(z(top(900, 3, Top::Double))) };
         assert!(!done(Step::Zoom, &old, &good[1..], 2000));
     }
 
@@ -824,6 +830,34 @@ pub mod tests {
             assert_eq!(*result, Some(want), "{step:?}");
         }
         assert_eq!((s.count(Outcome::Passed), s.count(Outcome::Skipped)), (8, 3));
+    }
+
+    #[test]
+    fn a_break_in_the_feed_forgets_what_was_known_and_keeps_the_results() {
+        // Hover: one hovering line, then the feed breaks off before the 300 ms are up. Time alone must not pass it.
+        let mut s = Session::new();
+        s.observe(&[hover(5000)], 100);
+        s.interrupt(200);
+        s.observe(&[], 5000);
+        assert_eq!(s.phase(), Phase::Waiting(0), "a stale line is not a hover");
+        s.observe(&[hover(90_000)], 5100);
+        s.observe(&[], 5400);
+        assert!(matches!(s.phase(), Phase::Ticked { step: 0, .. }), "hovering after the feed is back counts");
+
+        // Top button: the service restarted and counts gestures from zero again.
+        let mut s = Session::new();
+        s.observe(&[top(1000, 7, Top::Double)], 0);
+        s.jump(7, 10);
+        s.interrupt(20);
+        s.observe(&[at(50, |_| {})], 100);
+        assert_eq!(s.phase(), Phase::Waiting(7), "the first line after a break is the baseline");
+        s.observe(&[top(400, 1, Top::Single)], 500);
+        assert!(matches!(s.phase(), Phase::Ticked { step: 7, .. }), "1 is new although the old count was 7");
+        assert_eq!(s.results()[7], Some(Outcome::Passed));
+        // A break while the tick is up does not undo it.
+        s.interrupt(600);
+        assert!(matches!(s.phase(), Phase::Ticked { step: 7, .. }));
+        assert_eq!(s.results()[7], Some(Outcome::Passed));
     }
 
     #[test]

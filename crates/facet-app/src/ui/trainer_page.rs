@@ -7,6 +7,8 @@ use crate::clip;
 use crate::live::{self, Feed};
 use crate::trainer::{Outcome, Phase, Session, Step};
 use eframe::egui::{pos2, vec2, Align2, Rect, StrokeKind};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// Below this page width the clip sits above the text instead of beside it.
 const SIDE_BY_SIDE: f32 = 1040.0;
@@ -25,12 +27,22 @@ pub(super) struct Trainer {
     pin_frame: Option<usize>,
     /// The page was hidden: what the pen did meanwhile must not count.
     away: bool,
+    /// Shared with the feed's wake callback: pen movement repaints the window only while this page shows.
+    visible: Arc<AtomicBool>,
+    /// The feed connection the session's knowledge comes from (`live::Snapshot::connections`).
+    connection: u64,
 }
 
 impl Trainer {
     pub(super) fn from_env(env: impl Fn(&str) -> Option<String>, is_shot: bool, ctx: &egui::Context) -> Trainer {
         let wake = ctx.clone();
-        let live = live::Handle::spawn(live::source(&env), move || wake.request_repaint());
+        let visible = Arc::new(AtomicBool::new(true));
+        let shown = visible.clone();
+        let live = live::Handle::spawn(live::source(&env), move || {
+            if shown.load(Ordering::Relaxed) {
+                wake.request_repaint();
+            }
+        });
         let mut session = Session::new();
         // Development and screenshots: FACET_TRAINER_STEP=<step key> opens at that step.
         if let Some(step) = env("FACET_TRAINER_STEP").and_then(|k| Step::from_key(&k)) {
@@ -38,7 +50,12 @@ impl Trainer {
         }
         let auto_skip = if is_shot { env("FACET_SHOT_SKIP").map(|v| v.split(',').filter_map(Step::from_key).collect()).unwrap_or_default() } else { Vec::new() };
         let pin_frame = if is_shot { env("FACET_CLIP_FRAME").and_then(|v| v.trim().parse().ok()) } else { None };
-        Trainer { live, cursor: 0, session, player: None, epoch: Instant::now(), auto_skip, pin_frame, away: false }
+        Trainer { live, cursor: 0, session, player: None, epoch: Instant::now(), auto_skip, pin_frame, away: false, visible, connection: 0 }
+    }
+
+    /// Screenshots: the clip that is showing has every frame decoded (or there is none, or it failed).
+    pub(super) fn clip_ready(&self) -> bool {
+        self.player.as_ref().is_none_or(|p| p.loaded() || p.problem.is_some())
     }
 
     fn now_ms(&self) -> u64 {
@@ -49,18 +66,30 @@ impl Trainer {
     pub(super) fn hide(&mut self) {
         self.player = None;
         self.away = true;
+        self.visible.store(false, Ordering::Relaxed);
     }
 
     /// Feed the session and keep the right clip loaded. Called once per frame while the page shows.
-    fn advance(&mut self, ctx: &egui::Context) {
+    fn advance(&mut self, ctx: &egui::Context, snap: &live::Snapshot) {
         let now = self.now_ms();
+        self.visible.store(true, Ordering::Relaxed);
         let new = self.live.take_new(&mut self.cursor);
-        if self.away {
-            self.away = false;
+        let broken = matches!(snap.feed, Feed::Unavailable(_) | Feed::Connecting);
+        let fresh = snap.connections != self.connection;
+        self.connection = snap.connections;
+        if broken || fresh {
+            // Not one continuous feed: what the session knew is stale (see `Session::interrupt`). The first
+            // line of the new connection becomes the baseline.
+            self.session.interrupt(now);
+        }
+        if broken {
+            self.session.observe(&[], now);
+        } else if self.away {
             self.session.resume(new.last().cloned(), now);
         } else {
             self.session.observe(&new, now);
         }
+        self.away = false;
         if let (Phase::Waiting(_), Some(step)) = (self.session.phase(), self.session.current()) {
             if self.auto_skip.contains(&step) {
                 self.session.skip(now);
@@ -83,12 +112,18 @@ impl App {
         let ctx = ui.ctx().clone();
         let is_shot = self.shot.is_some();
         let t = self.trainer.get_or_insert_with(|| Trainer::from_env(paths::os_env, is_shot, &ctx));
-        t.advance(&ctx);
         let snap = t.live.snapshot();
+        t.advance(&ctx, &snap);
         let source = t.live.source().clone();
         let now = t.now_ms();
 
         feed_status(ui, &snap.feed, &source);
+        if let Some(problem) = snap.last_problem.as_ref().filter(|_| snap.rejected > 0) {
+            text_row(ui, |ui| {
+                dot(ui, WARNING);
+                ui.label(meta(format!("{} lines from the feed were not understood. {problem}", snap.rejected)));
+            });
+        }
         let Some(step) = t.session.current() else {
             summary(ui, &mut t.session, now);
             return;
