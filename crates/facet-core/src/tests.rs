@@ -545,3 +545,98 @@ fn releasing_side_mid_zoom_ends_the_zoom_at_once_so_ctrl_is_not_left_held() {
     let out = feed(&mut e, &[(1, 331, 0)]);
     assert!(out.contains(&Out::DragEnd), "side released with the pen still: Ctrl goes up now, got {out:?}");
 }
+
+// ---- cases from the pre-release review: the daemon ticks after every event, so these tests tick too
+
+/// One frame followed by a tick, as facetd does.
+fn ft(e: &mut Engine, evs: &[(u16, u16, i32)], t: u64) -> Vec<Out> {
+    let mut out = frame(e, evs, t);
+    out.extend(e.tick(t));
+    out
+}
+
+#[test]
+fn a_slow_second_click_still_makes_a_double_even_when_the_clock_ticks_mid_press() {
+    let mut e = Engine::new(Config::default(), G, 0);
+    let mut out = ft(&mut e, &[(1, 320, 1), (3, 0, 4800), (3, 1, 3000)], 0);
+    out.extend(ft(&mut e, &[(1, 331, 1)], 1000));
+    out.extend(ft(&mut e, &[(1, 331, 0)], 1100));
+    out.extend(ft(&mut e, &[(1, 331, 1)], 1450)); // starts 350 ms after the first release: inside the window
+    out.extend(e.tick(1510)); // ...but the window closes while it is still held
+    out.extend(ft(&mut e, &[(1, 331, 0)], 1550));
+    out.extend(e.tick(2100));
+    assert_eq!(e.mode(), "nav");
+    assert!(stylus_keys(&out).iter().all(|(c, _)| *c != 331), "no click reaches the desktop: {out:?}");
+}
+
+#[test]
+fn a_hover_click_is_not_lost_when_the_pen_is_pulled_away_at_once() {
+    let mut e = Engine::new(Config::default(), G, 0);
+    ft(&mut e, &[(1, 320, 1), (3, 0, 4800), (3, 1, 3000)], 0);
+    let mut out = ft(&mut e, &[(1, 331, 1)], 1000);
+    out.extend(ft(&mut e, &[(1, 331, 0)], 1080));
+    out.extend(ft(&mut e, &[(1, 320, 0)], 1120));
+    out.extend(e.tick(1260));
+    out.extend(e.tick(1600));
+    let keys = stylus_keys(&out);
+    assert_eq!(keys.iter().filter(|k| **k == (331, 1)).count(), 1, "one right click: {keys:?}");
+    let click_at = keys.iter().position(|k| *k == (331, 0)).unwrap();
+    let out_at = keys.iter().position(|k| *k == (320, 0)).unwrap();
+    assert!(click_at < out_at, "the click lands before the pen leaves: {keys:?}");
+}
+
+#[test]
+fn nav_never_forwards_a_side_click_even_with_the_eraser_end_down() {
+    let mut e = Engine::new(Config::default(), G, 0);
+    ft(&mut e, &[(1, 320, 1), (3, 0, 4800), (3, 1, 3000)], 0);
+    ft(&mut e, &[(1, 331, 1)], 1000);
+    ft(&mut e, &[(1, 331, 0)], 1100);
+    ft(&mut e, &[(1, 331, 1)], 1300);
+    ft(&mut e, &[(1, 331, 0)], 1400);
+    assert_eq!(e.mode(), "nav");
+    ft(&mut e, &[(1, 320, 0), (1, 321, 1)], 3000);
+    e.tick(3200); // the eraser is now the settled tool
+    let mut out = ft(&mut e, &[(1, 331, 1)], 4000);
+    out.extend(ft(&mut e, &[(1, 331, 0)], 4900)); // a long press, so not half of a double-click
+    out.extend(e.tick(5500));
+    assert!(stylus_keys(&out).iter().all(|(c, _)| *c != 331), "{out:?}");
+}
+
+#[test]
+fn a_tool_change_that_matured_during_contact_is_delivered_after_the_tip_lifts() {
+    let mut e = Engine::new(Config::default(), G, 0);
+    ft(&mut e, &[(1, 320, 1), (3, 0, 4800), (3, 1, 3000)], 0);
+    e.tick(200);
+    ft(&mut e, &[(1, 320, 0), (1, 321, 1), (1, 330, 1), (3, 24, 1500)], 1005); // the eraser end lands
+    ft(&mut e, &[(1, 321, 0), (1, 320, 1)], 1020); // flicker back to pen while touching
+    let mut out = ft(&mut e, &[(1, 330, 0), (3, 24, 0)], 1120);
+    out.extend(e.tick(1300));
+    let keys = stylus_keys(&out);
+    let up = keys.iter().position(|k| *k == (330, 0)).expect("tip-up reaches the desktop");
+    let swap = keys.iter().position(|k| *k == (321, 0)).expect("then the eraser leaves");
+    assert!(up < swap, "tip-up comes first: {keys:?}");
+}
+
+#[test]
+fn losing_the_pen_mid_zoom_without_a_tip_up_ends_the_zoom() {
+    let mut e = Engine::new(Config::default(), G, 0);
+    ft(&mut e, &[(1, 320, 1), (3, 0, 4800), (3, 1, 3000)], 0);
+    for (d, u) in [(1000, 1100), (1300, 1400)] {
+        ft(&mut e, &[(1, 331, 1)], d);
+        ft(&mut e, &[(1, 331, 0)], u);
+    }
+    assert_eq!(e.mode(), "nav");
+    ft(&mut e, &[(1, 331, 1)], 3000);
+    ft(&mut e, &[(1, 330, 1), (3, 24, 1500)], 3010);
+    let mut zoomed = false;
+    for i in 1..=12 {
+        zoomed |= ft(&mut e, &[(3, 1, 3000 - i * 38)], 3010 + i as u64 * 10).iter().any(|o| matches!(o, Out::Wheel { ctrl: true, .. }));
+    }
+    assert!(zoomed);
+    let mut out = ft(&mut e, &[(1, 320, 0)], 3200); // proximity lost, no BTN_TOUCH 0
+    out.extend(e.tick(3260));
+    assert!(!out.contains(&Out::DragEnd), "a short dropout is bridged");
+    out.extend(e.tick(3400));
+    assert!(out.contains(&Out::DragEnd), "a real loss ends the zoom, so Ctrl is released: {out:?}");
+    assert!(!e.pen().touch && !e.pen().in_range);
+}

@@ -50,7 +50,7 @@ KEEP_LOGS = 40
 def open_log():
     global LOG
     os.makedirs(LOG_DIR, exist_ok=True)
-    old = sorted(f for f in os.listdir(LOG_DIR) if f.endswith(".jsonl"))
+    old = sorted(f for f in os.listdir(LOG_DIR) if f.startswith("gym-") and f.endswith(".jsonl"))
     for f in old[:-KEEP_LOGS]:
         os.remove(os.path.join(LOG_DIR, f))
     LOG = open(os.path.join(LOG_DIR, time.strftime("gym-%Y%m%d-%H%M%S.jsonl")), "w", buffering=1)

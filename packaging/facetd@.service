@@ -10,7 +10,8 @@ Environment=FACET_CONFIG=/home/%i/.config/facet/facet.toml
 ExecStart=/usr/local/bin/facetd
 Restart=on-failure
 RestartSec=2
-# status.json for the app and the Shell extension: /run/facet/status.json, world-readable.
+# /run/facet/status.json is world-readable (mode and health). /run/facet/live.sock is handed to the owner of the
+# config directory, mode 0600.
 RuntimeDirectory=facet
 RuntimeDirectoryMode=0755
 # Needs only input devices and uinput. If facetd stops or crashes, the kernel drops its grab and the plain pen returns.

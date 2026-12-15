@@ -17,7 +17,7 @@ use evdev::{
 };
 use facet_core::{Config, DeviceStatus, Engine, Geometry, Out, PenLive, Raw, Status, Top};
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -344,7 +344,9 @@ impl ConfigFile {
         self.mtime = m;
         Some(match std::fs::read_to_string(&self.path) {
             Ok(t) => Config::parse(&t).map_err(|e| e.to_string()),
-            Err(_) => Ok(Config::default()), // no file: built-in default (Joe's mapping)
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()), // no file: built-in default
+            // Unreadable is not the same as absent: keep the mapping that works and say why.
+            Err(e) => Err(format!("cannot read {}: {e}", self.path.display())),
         })
     }
 }
@@ -381,7 +383,22 @@ fn main() {
         let _ = std::fs::remove_file(&path);
         match UnixListener::bind(&path) {
             Ok(l) => {
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666));
+                // The feed carries pen position and any bound command line, so it is for the pen's user only:
+                // the socket goes to whoever owns the config directory. If that cannot be worked out (no config
+                // directory yet), it stays readable by root alone.
+                let owner = a.config.parent().and_then(|d| std::fs::metadata(d).ok()).map(|m| m.uid());
+                let mode = match owner.map(|uid| std::os::unix::fs::chown(&path, Some(uid), None)) {
+                    Some(Ok(())) => 0o600,
+                    Some(Err(e)) => {
+                        log(format!("live feed: cannot hand the socket to uid {}: {e}; root only", owner.unwrap_or(0)));
+                        0o600
+                    }
+                    None => {
+                        log("live feed: no config directory to take the owner from; root only");
+                        0o600
+                    }
+                };
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
                 let (clients, new_client) = (clients.clone(), new_client.clone());
                 std::thread::spawn(move || {
                     for s in l.incoming() {
@@ -469,8 +486,9 @@ fn main() {
                     pointer = match build_pointer(&abs) {
                         Ok(p) => Some(p),
                         Err(e) => {
-                            log(format!("cannot create {POINTER_NAME}: {e}"));
-                            None
+                            // Without it Nav swallows the pen and nothing pans or zooms: same policy as above.
+                            log(format!("cannot create {POINTER_NAME}: {e}; exiting so the pen is not left grabbed"));
+                            std::process::exit(1);
                         }
                     };
                 }
@@ -503,10 +521,12 @@ fn main() {
                 log(format!("top button {node} attached"));
                 status.top_button = DeviceStatus { node: Some(node), grabbed: grab };
                 dirty = true;
+                live_force = true;
             }
             Ok(Msg::TopDetached) => {
                 status.top_button = DeviceStatus::default();
                 dirty = true;
+                live_force = true;
             }
             Ok(Msg::Top(g)) => {
                 log(format!("{} in mode {}", g.name(), engine.mode()));
@@ -530,6 +550,7 @@ fn main() {
                         status.config_error = None;
                         status.default_mode = c.default_mode.clone();
                         outs.extend(engine.set_config(c));
+                        status.mode_label = engine.mode_label();
                     }
                     Err(e) => {
                         log(format!("config rejected, keeping previous: {e}"));
@@ -570,6 +591,10 @@ fn main() {
                 }
                 Out::Chord(codes) => {
                     let key = EventType::KEY.0;
+                    // A zoom in progress holds Ctrl on the pointer device; the desktop would add it to this
+                    // chord. Let go for the chord and take it back afterwards.
+                    let zooming = ctrl_down;
+                    set_ctrl(&mut pointer, &mut ctrl_down, false);
                     match keyboard.as_mut() {
                         Some(k) => {
                             let down: Vec<InputEvent> = codes.iter().map(|c| InputEvent::new(key, *c, 1)).collect();
@@ -578,8 +603,10 @@ fn main() {
                                 log(format!("chord not sent: {e}"));
                             }
                         }
+                        None if grab => log("chord not sent: the virtual keyboard could not be created"),
                         None => log(format!("would press keys {codes:?}")),
                     }
+                    set_ctrl(&mut pointer, &mut ctrl_down, zooming);
                 }
                 Out::Session { open, run } => {
                     session_seq += 1;

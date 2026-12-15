@@ -5,7 +5,8 @@
 //! - `Config::parse` validates every `goto` target; `facetd` keeps running the last valid config when a new file
 //!   fails to parse, and reports the error in `status.json`.
 //! - Safety rule enforced by the engine, not by config: in any mode other than `default_mode`, a top-button HOLD
-//!   always returns to `default_mode`, whatever the file says. A sticky mode can therefore never trap the pen.
+//!   that the mode leaves unbound returns to `default_mode`. (A mode that binds HOLD to something else, as the
+//!   default Nav does, relies on its own way back: the side double-click.)
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
