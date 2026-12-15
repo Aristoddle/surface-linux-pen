@@ -1,0 +1,38 @@
+//! Live pen state: one JSON object per line on the unix socket `$RUNTIME_DIRECTORY/live.sock`
+//! (`/run/facet/live.sock`, mode 0666). facetd sends a line on every button/contact change, every top-button
+//! gesture, every mode change, and at most every 16 ms while the pen moves. Clients only read.
+
+use serde::{Deserialize, Serialize};
+
+pub const LIVE_SOCKET: &str = "live.sock";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct PenLive {
+    pub t_ms: u64,
+    /// Pen (either end) is within hover range of the screen.
+    pub in_range: bool,
+    pub touching: bool,
+    /// The eraser end is the one near the screen.
+    pub eraser: bool,
+    pub side: bool,
+    /// 0.0..=1.0 of the device's pressure range.
+    pub pressure: f32,
+    /// 0.0..=1.0 across the screen, origin top-left.
+    pub x: f32,
+    pub y: f32,
+    pub mode: String,
+    /// "top_single" | "top_double" | "top_hold"; `top_seq` increases by one per gesture, so a repeat is visible.
+    pub last_top: Option<String>,
+    pub top_seq: u64,
+}
+
+impl PenLive {
+    pub fn to_line(&self) -> String {
+        let mut s = serde_json::to_string(self).expect("PenLive always serializes");
+        s.push('\n');
+        s
+    }
+    pub fn from_line(s: &str) -> Result<PenLive, serde_json::Error> {
+        serde_json::from_str(s.trim())
+    }
+}

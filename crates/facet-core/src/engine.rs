@@ -80,6 +80,20 @@ struct Pen {
     side: bool,
     touch: bool,
     rubber: bool,
+    pen_tool: bool,
+    pressure: i32,
+}
+
+/// Raw pen state for the live feed (device units).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PenView {
+    pub x: i32,
+    pub y: i32,
+    pub pressure: i32,
+    pub in_range: bool,
+    pub touch: bool,
+    pub side: bool,
+    pub rubber: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -124,6 +138,19 @@ impl Engine {
 
     pub fn mode(&self) -> &str {
         &self.mode
+    }
+
+    pub fn pen(&self) -> PenView {
+        let p = &self.pen;
+        PenView {
+            x: p.x,
+            y: p.y,
+            pressure: if p.touch { p.pressure } else { 0 },
+            in_range: p.pen_tool || p.rubber,
+            touch: p.touch,
+            side: p.side,
+            rubber: p.rubber,
+        }
     }
 
     pub fn config(&self) -> &Config {
@@ -206,6 +233,8 @@ impl Engine {
                 (EV_KEY, BTN_STYLUS) => self.pen.side = e.value != 0,
                 (EV_KEY, BTN_TOUCH) => self.pen.touch = e.value != 0,
                 (EV_KEY, BTN_TOOL_RUBBER) => self.pen.rubber = e.value != 0,
+                (EV_KEY, BTN_TOOL_PEN) => self.pen.pen_tool = e.value != 0,
+                (EV_ABS, 24) => self.pen.pressure = e.value,
                 _ => {}
             }
         }
